@@ -2,6 +2,7 @@ package vless
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 	"xiaov2b-node/internal/audit"
 	"xiaov2b-node/internal/config"
 	"xiaov2b-node/internal/limiter"
+	"xiaov2b-node/internal/outbound"
 	"xiaov2b-node/internal/panel"
 	"xiaov2b-node/internal/protocol"
 )
@@ -66,7 +69,7 @@ func New(deps protocol.Deps) (*Server, error) {
 	useTLS := !useReality && (deps.NodeConfig.CertMode == "file" || deps.NodeConfig.CertMode == "selfsigned" || deps.NodeConfig.CertMode == "http" || deps.NodeConfig.CertMode == "dns" || int(deps.PanelConfig.TLS) == 1)
 
 	if useReality {
-		rc, err := buildRealityConfig(deps.NodeConfig.Reality, deps.PanelConfig)
+		rc, err := buildRealityConfig(deps.NodeConfig.Reality, deps.PanelConfig, deps.Dialer)
 		if err != nil {
 			return nil, fmt.Errorf("vless reality config: %w", err)
 		}
@@ -80,7 +83,7 @@ func New(deps protocol.Deps) (*Server, error) {
 	return s, nil
 }
 
-func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp) (*reality.Config, error) {
+func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp, dialer *outbound.Dialer) (*reality.Config, error) {
 	ts := pc.TLSSettings
 	if ts == nil && local == nil {
 		return nil, errors.New("REALITY requires panel tls_settings or local nodes[].reality block")
@@ -100,24 +103,33 @@ func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp) (
 
 	// Dest: local override > panel dest > panel server_name > local server_names[0]
 	dest := ""
+	destFromLocal := false
 	if local != nil && strings.TrimSpace(local.Dest) != "" {
 		dest = strings.TrimSpace(local.Dest)
+		destFromLocal = true
 	} else if ts != nil && strings.TrimSpace(string(ts.Dest)) != "" {
 		dest = strings.TrimSpace(string(ts.Dest))
 	} else if ts != nil && strings.TrimSpace(string(ts.ServerName)) != "" {
 		dest = strings.TrimSpace(strings.Split(string(ts.ServerName), ",")[0])
 	} else if local != nil && len(local.ServerNames) > 0 {
 		dest = strings.TrimSpace(local.ServerNames[0])
+		destFromLocal = true
 	}
 	if dest == "" {
 		return nil, errors.New("reality dest/server_name is empty")
 	}
-	if !strings.Contains(dest, ":") {
+	if _, _, splitErr := net.SplitHostPort(dest); splitErr != nil {
 		port := "443"
 		if ts != nil && strings.TrimSpace(string(ts.ServerPort)) != "" {
 			port = strings.TrimSpace(string(ts.ServerPort))
 		}
-		dest = net.JoinHostPort(dest, port)
+		// Handle bare IPv6 (e.g. "2001:db8::1") or hostname cleanly without mangling colons.
+		bare := strings.Trim(dest, "[]")
+		if _, parseErr := netip.ParseAddr(bare); parseErr == nil {
+			dest = net.JoinHostPort(bare, port)
+		} else {
+			dest = net.JoinHostPort(dest, port)
+		}
 	}
 
 	// ServerNames: local override if non-empty, else panel server_name (comma-separated), else dest host.
@@ -142,27 +154,43 @@ func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp) (
 		}
 	}
 
-	// ShortIDs: local override if non-empty, else panel short_id (comma-separated), else empty short_id.
+	// ShortIDs: local override if non-empty, else panel short_id (comma-separated).
+	// Ignore empty trailing tokens from inputs like "abcd," so an empty ShortID isn't accidentally opened!
 	shortIDs := make(map[[8]byte]bool)
-	var rawSIDs []string
 	if local != nil && len(local.ShortIDs) > 0 {
-		rawSIDs = local.ShortIDs
+		for _, sidHex := range local.ShortIDs {
+			sidHex = strings.TrimSpace(sidHex)
+			if sidHex == "" {
+				shortIDs[[8]byte{}] = true
+				continue
+			}
+			b, err := hex.DecodeString(sidHex)
+			if err != nil || len(b) > 8 {
+				return nil, fmt.Errorf("invalid reality short_id %q", sidHex)
+			}
+			var sid [8]byte
+			copy(sid[:], b)
+			shortIDs[sid] = true
+		}
 	} else if ts != nil {
-		rawSIDs = strings.Split(string(ts.ShortID), ",")
-	}
-	for _, sidHex := range rawSIDs {
-		sidHex = strings.TrimSpace(sidHex)
-		if sidHex == "" {
+		rawSIDStr := strings.TrimSpace(string(ts.ShortID))
+		if rawSIDStr == "" {
 			shortIDs[[8]byte{}] = true
-			continue
+		} else {
+			for _, sidHex := range strings.Split(rawSIDStr, ",") {
+				sidHex = strings.TrimSpace(sidHex)
+				if sidHex == "" {
+					continue
+				}
+				b, err := hex.DecodeString(sidHex)
+				if err != nil || len(b) > 8 {
+					return nil, fmt.Errorf("invalid reality short_id %q", sidHex)
+				}
+				var sid [8]byte
+				copy(sid[:], b)
+				shortIDs[sid] = true
+			}
 		}
-		b, err := hex.DecodeString(sidHex)
-		if err != nil || len(b) > 8 {
-			return nil, fmt.Errorf("invalid reality short_id %q", sidHex)
-		}
-		var sid [8]byte
-		copy(sid[:], b)
-		shortIDs[sid] = true
 	}
 	if len(shortIDs) == 0 {
 		shortIDs[[8]byte{}] = true
@@ -185,10 +213,28 @@ func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp) (
 		maxTimeDiff = time.Duration(int(ts.MaxTimeDiff)) * time.Millisecond
 	}
 
+	// SSRF defense for panel-supplied REALITY dest: unless configured explicitly in local config.yml,
+	// resolve and validate against Bogon/Private IPFilter before connecting.
+	rawDialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if !destFromLocal && dialer != nil && dialer.IPFilter != nil && dialer.IPFilter.BlockPrivate {
+			h, p, splitErr := net.SplitHostPort(address)
+			if splitErr != nil {
+				return nil, fmt.Errorf("invalid reality dest %q: %w", address, splitErr)
+			}
+			ip, ipErr := dialer.ResolveAndCheckIP(ctx, h)
+			if ipErr != nil {
+				return nil, fmt.Errorf("blocked reality dest %q: %w", h, ipErr)
+			}
+			return rawDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), p))
+		}
+		return rawDialer.DialContext(ctx, network, address)
+	}
+
 	return &reality.Config{
 		Show:                   false, // NEVER spam stdout/journald in production!
 		SessionTicketsDisabled: true,  // REQUIRED by xtls/reality!
-		DialContext:            (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		DialContext:            dialFn,
 		Type:                   "tcp",
 		Dest:                   dest,
 		Xver:                   xver,
@@ -252,7 +298,7 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	if s.mode != "reality" || nodeCfg == nil {
 		return nil
 	}
-	rc, err := buildRealityConfig(s.deps.NodeConfig.Reality, nodeCfg)
+	rc, err := buildRealityConfig(s.deps.NodeConfig.Reality, nodeCfg, s.deps.Dialer)
 	if err != nil {
 		return err
 	}
@@ -302,11 +348,6 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 		return fmt.Errorf("vless listen %s: %w", bindAddr, err)
 	}
 
-	var ln net.Listener = rawLn
-	if s.mode == "tls" {
-		ln = tls.NewListener(rawLn, s.tlsCfg)
-	}
-
 	hostDisp := listenIP
 	if hostDisp == "" {
 		hostDisp = "*"
@@ -317,13 +358,13 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	}
 
 	s.mu.Lock()
-	s.ln = ln
+	s.ln = rawLn
 	s.cancel = cancel
 	s.listenSummary = fmt.Sprintf("%s:%d/TCP (%s)", hostDisp, port, desc)
 	s.mu.Unlock()
 
 	s.wg.Add(1)
-	go s.acceptLoop(ctx, ln)
+	go s.acceptLoop(ctx, rawLn)
 	return nil
 }
 
@@ -353,19 +394,63 @@ func (s *Server) Close() error {
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer s.wg.Done()
 	for {
-		c, err := ln.Accept()
+		c, err := protocol.AcceptWithBackoff(ctx, ln, s.deps.Logger, "vless")
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			continue
+			return
 		}
 		go s.handleConn(ctx, c)
 	}
 }
 
+// realityGuardConn enforces handshake/fallback idle timeouts on raw TCP connections
+// handed to xtls/reality (which does not set read/write deadlines on fallback mirroring).
+// Once authentication succeeds, disable() removes the overhead while keeping NetConn() unwrappable.
+type realityGuardConn struct {
+	net.Conn
+	active atomic.Bool
+	idle   time.Duration
+}
+
+func (g *realityGuardConn) NetConn() net.Conn { return g.Conn }
+
+func (g *realityGuardConn) CloseWrite() error {
+	if cw, ok := g.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+var _ reality.CloseWriteConn = (*realityGuardConn)(nil)
+
+func (g *realityGuardConn) disable() {
+	g.active.Store(false)
+	_ = g.Conn.SetDeadline(time.Time{})
+}
+
+func (g *realityGuardConn) Read(p []byte) (int, error) {
+	if g.active.Load() && g.idle > 0 {
+		_ = g.Conn.SetReadDeadline(time.Now().Add(g.idle))
+	}
+	return g.Conn.Read(p)
+}
+
+func (g *realityGuardConn) Write(p []byte) (int, error) {
+	if g.active.Load() && g.idle > 0 {
+		_ = g.Conn.SetWriteDeadline(time.Now().Add(g.idle))
+	}
+	return g.Conn.Write(p)
+}
+
 func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
+	defer protocol.RecoverConn(s.deps.Logger, "vless")
 	defer raw.Close()
+
+	releasePreAuth, ok := protocol.AcquirePreAuth(ctx, s.deps.PreAuthSem)
+	if !ok {
+		return
+	}
+	defer releasePreAuth()
+
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
@@ -381,48 +466,80 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 		if rcCfg == nil {
 			return
 		}
+		guard := &realityGuardConn{Conn: raw, idle: hsTimeout}
+		guard.active.Store(true)
+		// Cap maximum duration of unauthenticated REALITY fallback mirroring to Dest.
+		maxFallbackTimer := time.AfterFunc(2*time.Minute, func() {
+			if guard.active.Load() {
+				_ = raw.Close()
+			}
+		})
 		hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
-		rc, err := reality.Server(hsCtx, raw, rcCfg)
+		rc, err := reality.Server(hsCtx, guard, rcCfg)
 		cancel()
 		if err != nil {
+			maxFallbackTimer.Stop()
 			// Unauthorized probers are transparently mirrored to dest by reality.Server().
 			return
 		}
+		guard.disable()
+		maxFallbackTimer.Stop()
 		conn = rc
+	} else if s.mode == "tls" {
+		_ = raw.SetDeadline(time.Now().Add(hsTimeout))
+		tlsConn := tls.Server(raw, s.tlsCfg)
+		hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
+		err := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if err != nil {
+			return
+		}
+		conn = tlsConn
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(hsTimeout))
-	br := bufio.NewReaderSize(conn, 8192)
+	// Single-Read fast probe detection: eliminates 10s Peek(18) timing cliff and bufio.Reader timeout poisoning!
+	_ = conn.SetDeadline(time.Now().Add(hsTimeout))
+	var initBuf [4096]byte
+	total := 0
+	for total < 18 {
+		n, rerr := conn.Read(initBuf[total:])
+		if n > 0 {
+			total += n
+			// VLESS v0 MUST start with 0x00; any HTTP/1.1 ("GET ", "POST", ...) or HTTP/2 ("PRI ") fails on byte 0 in <1ms!
+			if initBuf[0] != 0x00 {
+				if s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
+					s.serveTLSFallback(ctx, conn, initBuf[:total])
+				}
+				return
+			}
+		}
+		if rerr != nil {
+			if total > 0 && s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
+				s.serveTLSFallback(ctx, conn, initBuf[:total])
+			}
+			return
+		}
+	}
 
-	// Peek first 18 bytes ([ver:1=0] [uuid:16] [addonsLen:1]) so VLESS+TLS can transparently fall back on probes!
-	peek, err := br.Peek(18)
-	if err != nil {
-		if s.mode == "tls" && br.Buffered() > 0 && s.deps.NodeConfig.FallbackAddr != "" {
-			s.serveTLSFallback(ctx, conn, br)
-		}
-		return
-	}
-	if peek[0] != 0x00 {
-		if s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
-			s.serveTLSFallback(ctx, conn, br)
-		}
-		return
-	}
 	var id16 [16]byte
-	copy(id16[:], peek[1:17])
+	copy(id16[:], initBuf[1:17])
 
 	s.mu.RLock()
 	userUUID, ok := s.users[id16]
 	s.mu.RUnlock()
 	if !ok {
 		if s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
-			s.serveTLSFallback(ctx, conn, br)
+			s.serveTLSFallback(ctx, conn, initBuf[:total])
 		}
 		return
 	}
 
-	addonsLen := int(peek[17])
-	_, _ = br.Discard(18)
+	addonsLen := int(initBuf[17])
+	var bodyReader io.Reader = conn
+	if total > 18 {
+		bodyReader = io.MultiReader(bytes.NewReader(initBuf[18:total]), conn)
+	}
+	br := bufio.NewReaderSize(bodyReader, 8192)
 
 	flow := ""
 	if addonsLen > 0 {
@@ -452,9 +569,12 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 			return
 		}
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	_ = conn.SetDeadline(time.Time{})
 
-	// Register the RAW socket closer so eviction/CloseAll NEVER emits an outer TLS close_notify into Direct streams!
+	// Authentication completed; release pre-auth slot before entering long-lived user session tracking.
+	releasePreAuth()
+
+	// Register the RAW *net.TCPConn closer so eviction/CloseAll NEVER emits an outer TLS close_notify into Direct streams!
 	handle, err := s.deps.Limiter.RegisterConn(userUUID, raw.RemoteAddr().String(), raw)
 	if err != nil {
 		return
@@ -503,8 +623,8 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	}
 }
 
-func (s *Server) serveTLSFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader) {
-	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, br)
+func (s *Server) serveTLSFallback(ctx context.Context, clientConn net.Conn, initialBytes []byte) {
+	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, initialBytes)
 }
 
 func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string, dstPort int, handle *limiter.UserHandle) {
@@ -530,7 +650,12 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 	// Client -> Target UDP (length-prefixed uint16 packets)
 	go func() {
 		defer wg.Done()
-		defer udpConn.Close()
+		defer func() {
+			_ = udpConn.Close()
+			// Unblock any stalled reply Write on stream before wg.Wait()!
+			_ = stream.SetWriteDeadline(time.Now())
+			_ = stream.Close()
+		}()
 		var lenBuf [2]byte
 		for {
 			_ = stream.SetReadDeadline(time.Now().Add(idle))
@@ -551,6 +676,7 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 			if err := handle.RecordUpload(ctx, pLen); err != nil {
 				return
 			}
+			_ = udpConn.SetWriteDeadline(time.Now().Add(idle))
 			_, _ = udpConn.Write(payload)
 		}
 	}()
@@ -558,13 +684,20 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 	// Target UDP -> Client
 	go func() {
 		defer wg.Done()
-		defer stream.Close()
+		defer func() {
+			_ = stream.SetWriteDeadline(time.Now())
+			_ = stream.Close()
+			_ = udpConn.Close()
+		}()
 		buf := make([]byte, 65536)
 		for {
 			_ = udpConn.SetReadDeadline(time.Now().Add(idle))
 			n, err := udpConn.Read(buf)
 			if err != nil {
 				return
+			}
+			if n > 65535 {
+				continue
 			}
 			if err := handle.RecordDownload(ctx, n); err != nil {
 				return
@@ -573,6 +706,7 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 			binary.BigEndian.PutUint16(frame[0:2], uint16(n))
 			copy(frame[2:], buf[:n])
 			writeMu.Lock()
+			_ = stream.SetWriteDeadline(time.Now().Add(idle))
 			_, wErr := stream.Write(frame)
 			writeMu.Unlock()
 			if wErr != nil {
@@ -618,7 +752,8 @@ func readVLESSAddr(r io.Reader) (string, error) {
 	}
 }
 
-// parseVLESSAddonsFlow parses protobuf field 1 (string Flow) from VLESS Addons bytes.
+// parseVLESSAddonsFlow parses protobuf field 1 (string Flow) from VLESS Addons bytes
+// using unsigned bounds checks to eliminate int64 overflow panics on crafted uvarints.
 func parseVLESSAddonsFlow(b []byte) string {
 	i := 0
 	for i < len(b) {
@@ -628,7 +763,7 @@ func parseVLESSAddonsFlow(b []byte) string {
 		fieldNum := tag >> 3
 		if wireType == 2 {
 			ln, n := binary.Uvarint(b[i:])
-			if n <= 0 || i+n+int(ln) > len(b) {
+			if n <= 0 || ln > uint64(len(b)-i-n) {
 				return ""
 			}
 			i += n
@@ -653,6 +788,13 @@ type vlessStdConn struct {
 
 func (c *vlessStdConn) Read(p []byte) (int, error) {
 	return c.br.Read(p)
+}
+
+func (c *vlessStdConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 func (c *vlessStdConn) Write(p []byte) (int, error) {

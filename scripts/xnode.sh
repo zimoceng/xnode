@@ -3,7 +3,7 @@ set -euo pipefail
 
 # xnode - xiaov2b-node 多协议节点终端交互控制面板与快捷管理命令
 # 用法: 直接运行 `xnode` 进入交互菜单，或使用:
-#   xnode status|start|stop|restart|log|report|add|edit|config|check|dns-test|porthop|update|uninstall
+#   xnode status|start|stop|restart|log|report|add|edit|config|check|cert|reality-key|dns-test|porthop|update|uninstall
 
 SERVICE_NAME="xiaov2b-node"
 BIN_PATH="/usr/local/bin/xiaov2b-node"
@@ -27,6 +27,11 @@ info()  { echo -e "${CYAN}[INFO]${PLAIN} $*"; }
 ok()    { echo -e "${GREEN}[OK]${PLAIN} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${PLAIN} $*"; }
 err()   { echo -e "${RED}[ERROR]${PLAIN} $*" >&2; }
+
+if [[ ! "${GH_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  err "非法的 XNODE_REPO 环境变量: ${GH_REPO}（必须为 owner/repo 格式）"
+  exit 1
+fi
 
 require_root() {
   if [[ ${EUID} -ne 0 ]]; then
@@ -54,6 +59,15 @@ get_local_tag() {
   if [[ -x "${BIN_PATH}" ]]; then
     "${BIN_PATH}" -v 2>/dev/null | awk '{print $2}' || echo ""
   fi
+}
+
+yaml_escape() {
+  local s="$1"
+  # 剔除换行与控制字符，转义反斜杠与双引号，彻底杜绝 YAML 注入
+  s="$(printf '%s' "$s" | tr -d '\000-\037\177')"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
 }
 
 show_dashboard() {
@@ -201,29 +215,40 @@ cmd_porthop() {
   if [[ -z "${target_port}" ]]; then
     read -rp "请输入 Hysteria2 实际监听端口（例如 443）: " target_port
   fi
-  if [[ ! "${range}" =~ ^[0-9]+-[0-9]+$ || ! "${target_port}" =~ ^[0-9]+$ ]]; then
-    err "格式错误！示例: xnode porthop 20000-30000 443"
+  # 严格禁止前导零，避免 Bash 八进制解析崩溃（08/09）
+  if [[ ! "${range}" =~ ^[1-9][0-9]*-[1-9][0-9]*$ || ! "${target_port}" =~ ^[1-9][0-9]*$ ]]; then
+    err "格式错误（不允许前导零）！示例: xnode porthop 20000-30000 443"
     return 1
   fi
-  local start_p="${range%-*}"
-  local end_p="${range#*-}"
-  if (( start_p < 1 || end_p > 65535 || start_p >= end_p || target_port < 1 || target_port > 65535 )); then
+  local start_p=$(( 10#${range%-*} ))
+  local end_p=$(( 10#${range#*-} ))
+  local tgt_p=$(( 10#${target_port} ))
+  if (( start_p < 1 || end_p > 65535 || start_p >= end_p || tgt_p < 1 || tgt_p > 65535 )); then
     err "端口范围不合法: ${range} -> ${target_port}"
     return 1
   fi
-  local iface
-  iface="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || echo "eth0")"
 
-  echo -e "${BOLD}推荐的 Hysteria2 UDP 端口跳跃规则（网卡: ${iface}，${start_p}-${end_p} -> ${target_port}）：${PLAIN}"
+  local iface=""
+  iface="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+  if [[ -z "${iface}" ]]; then
+    iface="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+  fi
+  if [[ -z "${iface}" || ! "${iface}" =~ ^[A-Za-z0-9._:@-]+$ ]]; then
+    err "无法自动识别合法默认出站网卡名（获取到: '${iface}'），请检查路由表。"
+    return 1
+  fi
+
+  echo -e "${BOLD}推荐的 Hysteria2 UDP 端口跳跃规则（网卡: ${iface}，${start_p}-${end_p} -> ${tgt_p}）：${PLAIN}"
   echo ""
-  echo -e "${CYAN}[方式 A: nftables]${PLAIN}"
+  echo -e "${CYAN}[方式 A: nftables (同时覆盖 IPv4/IPv6，幂等)]${PLAIN}"
   echo "  nft add table inet xnode_hy2"
+  echo "  nft flush table inet xnode_hy2"
   echo "  nft 'add chain inet xnode_hy2 prerouting { type nat hook prerouting priority dstnat; policy accept; }'"
-  echo "  nft add rule inet xnode_hy2 prerouting iifname \"${iface}\" udp dport ${start_p}-${end_p} redirect to :${target_port}"
+  echo "  nft add rule inet xnode_hy2 prerouting iifname \"${iface}\" udp dport ${start_p}-${end_p} redirect to :${tgt_p}"
   echo ""
-  echo -e "${CYAN}[方式 B: iptables]${PLAIN}"
-  echo "  iptables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -j REDIRECT --to-ports ${target_port}"
-  echo "  ip6tables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -j REDIRECT --to-ports ${target_port}"
+  echo -e "${CYAN}[方式 B: iptables + ip6tables]${PLAIN}"
+  echo "  iptables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -j REDIRECT --to-ports ${tgt_p}"
+  echo "  ip6tables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -j REDIRECT --to-ports ${tgt_p}"
   echo ""
 
   if [[ ${EUID} -eq 0 ]]; then
@@ -231,12 +256,20 @@ cmd_porthop() {
     if [[ "${apply_ans}" =~ ^[Yy]$ ]]; then
       if command -v nft >/dev/null 2>&1; then
         nft add table inet xnode_hy2
+        nft flush table inet xnode_hy2
         nft 'add chain inet xnode_hy2 prerouting { type nat hook prerouting priority dstnat; policy accept; }'
-        nft add rule inet xnode_hy2 prerouting iifname "${iface}" udp dport "${start_p}-${end_p}" redirect to :"${target_port}"
-        ok "已通过 nftables 应用 Hysteria2 UDP 端口跳跃规则 (${range} -> ${target_port})"
+        nft add rule inet xnode_hy2 prerouting iifname "${iface}" udp dport "${start_p}-${end_p}" redirect to :"${tgt_p}"
+        ok "已通过 nftables 幂等应用双栈 Hysteria2 UDP 端口跳跃规则 (${start_p}-${end_p} -> ${tgt_p})"
+        info "重启持久化提示: 可按发行版需要执行 nft list ruleset > /etc/nftables.conf 并启用 nftables 服务。"
       elif command -v iptables >/dev/null 2>&1; then
-        iptables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${target_port}"
-        ok "已通过 iptables 应用 Hysteria2 UDP 端口跳跃规则 (${range} -> ${target_port})"
+        iptables -t nat -C PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}" 2>/dev/null \
+          || iptables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}"
+        if command -v ip6tables >/dev/null 2>&1; then
+          ip6tables -t nat -C PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}" 2>/dev/null \
+            || ip6tables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}" || true
+        fi
+        ok "已通过 iptables/ip6tables 应用 Hysteria2 UDP 端口跳跃规则 (${start_p}-${end_p} -> ${tgt_p})"
+        info "重启持久化提示: 请使用 iptables-persistent / netfilter-persistent save 保存规则。"
       else
         err "系统未安装 nft 或 iptables"
         return 1
@@ -308,68 +341,70 @@ cmd_report() {
 }
 
 cmd_config() {
+  require_bin || return 1
   if [[ ! -f "${CONF_FILE}" ]]; then
     err "找不到配置文件: ${CONF_FILE}"
     return 1
   fi
-  info "当前配置文件（${CONF_FILE}，敏感密钥已自动脱敏）："
+  info "当前配置文件（${CONF_FILE}，由 Go YAML AST 结构化脱敏）："
   echo -e "${DIM}-------------------------------------------------${PLAIN}"
-  awk '
-    /^[[:space:]]*(panel_token|password|obfs_password|private_key|CF_DNS_API_TOKEN|CLOUDFLARE_DNS_API_TOKEN|CF_API_TOKEN|CF_Token|CF_API_KEY|CLOUDFLARE_API_KEY|CF_Key)[[:space:]]*:/ {
-      match($0, /^[[:space:]]*[A-Za-z0-9_]+[[:space:]]*:[[:space:]]*/)
-      prefix = substr($0, 1, RLENGTH)
-      val = substr($0, RLENGTH + 1)
-      gsub(/^["'\'']|["'\''][[:space:]]*$/, "", val)
-      if (length(val) <= 8) {
-        masked = "********"
-      } else {
-        masked = substr(val, 1, 4) "****" substr(val, length(val) - 3)
-      }
-      print prefix "\"" masked "\""
-      next
-    }
-    { print }
-  ' "${CONF_FILE}"
+  "${BIN_PATH}" -c "${CONF_FILE}" -show-config
   echo -e "${DIM}-------------------------------------------------${PLAIN}"
+}
+
+resolve_safe_editor() {
+  local req="${EDITOR:-}"
+  local base=""
+  if [[ -n "${req}" ]]; then
+    # 拒绝包含空白或 Shell 元字符的 EDITOR，仅允许白名单编辑器名
+    if [[ "${req}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+      base="$(basename "${req}")"
+      case "${base}" in
+        nano|vim|vi|nvim|micro|joe|emacs)
+          if command -v "${base}" >/dev/null 2>&1; then
+            echo "${base}"
+            return 0
+          fi
+          ;;
+      esac
+    fi
+    warn "忽略不在安全白名单中的 EDITOR 环境变量，将自动选用系统默认编辑器"
+  fi
+  for cand in nano vim vi; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  err "未找到可用文本编辑器 (nano/vim/vi)"
+  return 1
 }
 
 cmd_edit() {
   require_root
+  require_bin || return 1
   if [[ ! -f "${CONF_FILE}" ]]; then
     err "找不到配置文件: ${CONF_FILE}"
     return 1
   fi
-  local editor="${EDITOR:-}"
-  if [[ -z "${editor}" ]]; then
-    if command -v nano >/dev/null 2>&1; then
-      editor="nano"
-    elif command -v vim >/dev/null 2>&1; then
-      editor="vim"
-    else
-      editor="vi"
-    fi
-  fi
+  local editor
+  editor="$(resolve_safe_editor)" || return 1
 
-  local tmp_copy
+  local tmp_copy=""
   tmp_copy="$(mktemp "${CONF_DIR}/.config.edit.XXXXXX")"
-  cp "${CONF_FILE}" "${tmp_copy}"
-  chmod 0600 "${tmp_copy}"
+  trap 'rm -f -- "${tmp_copy:-}"' RETURN
+  install -m 0600 -o root -g root "${CONF_FILE}" "${tmp_copy}"
 
   "${editor}" "${tmp_copy}"
 
   if cmp -s "${CONF_FILE}" "${tmp_copy}"; then
-    rm -f "${tmp_copy}"
     info "配置内容未变更。"
     return 0
   fi
 
   if "${BIN_PATH}" -check -c "${tmp_copy}"; then
-    cp "${CONF_FILE}" "${CONF_FILE}.bak"
-    chmod 0640 "${CONF_FILE}.bak"
-    chown root:"${SERVICE_NAME}" "${CONF_FILE}.bak" 2>/dev/null || true
-    mv "${tmp_copy}" "${CONF_FILE}"
-    chown root:"${SERVICE_NAME}" "${CONF_FILE}" 2>/dev/null || true
-    chmod 0640 "${CONF_FILE}"
+    install -m 0640 -o root -g "${SERVICE_NAME}" "${CONF_FILE}" "${CONF_FILE}.bak"
+    install -m 0640 -o root -g "${SERVICE_NAME}" "${tmp_copy}" "${CONF_FILE}"
     ok "配置已保存并通过校验（旧配置已备份至 ${CONF_FILE}.bak）"
     read -rp "是否立即安全重启 ${SERVICE_NAME} 使新配置生效？[Y/n]: " ans
     if [[ ! "${ans}" =~ ^[Nn]$ ]]; then
@@ -377,7 +412,6 @@ cmd_edit() {
     fi
   else
     err "新配置校验失败，未覆盖线上配置！原配置保持不变。"
-    rm -f "${tmp_copy}"
     return 1
   fi
 }
@@ -398,11 +432,50 @@ validate_node_ids_input() {
 detect_gomemlimit() {
   local mem_mb
   mem_mb="$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}' || echo 2048)"
-  if [[ "${mem_mb}" -le 1200 ]]; then
-    echo "320MiB"
-  else
+  if [[ ! "${mem_mb}" =~ ^[0-9]+$ ]]; then
     echo "512MiB"
+  elif (( mem_mb <= 1200 )); then
+    echo "320MiB"
+  elif (( mem_mb <= 2500 )); then
+    echo "512MiB"
+  else
+    echo "1024MiB"
   fi
+}
+
+# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（即使 nodes: 不在文件末尾也不会破坏结构）
+append_node_block_safely() {
+  local src_file="$1"
+  local block_file="$2"
+  local dst_file="$3"
+  awk -v blk="$block_file" '
+    BEGIN { in_nodes = 0; inserted = 0 }
+    /^nodes:[[:space:]]*(#.*)?$/ {
+      in_nodes = 1
+      print
+      next
+    }
+    in_nodes && /^[^[:space:]#]/ {
+      while ((getline line < blk) > 0) print line
+      close(blk)
+      inserted = 1
+      in_nodes = 0
+    }
+    { print }
+    END {
+      if (in_nodes && !inserted) {
+        while ((getline line < blk) > 0) print line
+        close(blk)
+        inserted = 1
+      }
+      if (!inserted) {
+        print ""
+        print "nodes:"
+        while ((getline line < blk) > 0) print line
+        close(blk)
+      }
+    }
+  ' "$src_file" > "$dst_file"
 }
 
 cmd_wizard() {
@@ -432,7 +505,7 @@ cmd_wizard() {
   echo ""
   echo -e "${BOLD}请选择协议类型 (node_type)：${PLAIN}"
   echo -e "  ${GREEN}1.${PLAIN} vless        (VLESS + Vision + REALITY / TLS)"
-  echo -e "  ${GREEN}2.${PLAIN} anytls       (AnyTLS v2 多路复用 + UoT)"
+  echo -e "  ${GREEN}2.${PLAIN} anytls       (AnyTLS v2 多路复用 + UoT v2)"
   echo -e "  ${GREEN}3.${PLAIN} hysteria2    (Hysteria2 v2.14.1 + Salamander)"
   echo -e "  ${GREEN}4.${PLAIN} mieru        (Mieru v3 原生嵌入式)"
   echo -e "  ${GREEN}5.${PLAIN} shadowsocks  (Shadowsocks 2022 SIP022)"
@@ -470,7 +543,8 @@ cmd_wizard() {
   done
 
   while true; do
-    read -rp "面板通信密钥 panel_token: " panel_token
+    read -rsp "面板通信密钥 panel_token（输入不回显）: " panel_token
+    echo ""
     if [[ -n "${panel_token}" ]]; then
       break
     fi
@@ -524,7 +598,8 @@ cmd_wizard() {
           echo -e "  ${YELLOW}PublicKey:${PLAIN} ${pub_out}"
           echo -e "  ${YELLOW}ShortID:${PLAIN}   ${reality_sid}"
         else
-          read -rp "请输入 PrivateKey: " reality_priv
+          read -rsp "请输入 PrivateKey（输入不回显）: " reality_priv
+          echo ""
           read -rp "请输入 ShortID (16位以内十六进制，可留空): " reality_sid
         fi
       fi
@@ -544,7 +619,8 @@ cmd_wizard() {
     if [[ "${cert_mode}" == "dns" ]]; then
       read -rp "DNS 服务商 dns_provider [默认 cloudflare]: " dns_provider
       dns_provider="${dns_provider:-cloudflare}"
-      read -rp "Cloudflare API Token (CF_DNS_API_TOKEN，可留空稍后编辑填入): " cf_token
+      read -rsp "Cloudflare API Token (CF_DNS_API_TOKEN，输入不回显，可留空稍后编辑): " cf_token
+      echo ""
     fi
   fi
 
@@ -554,35 +630,80 @@ cmd_wizard() {
   fi
 
   if [[ "${node_type}" == "mieru" ]]; then
-    read -rp "Mieru MTU 大小 [回车默认 1400]: " mtu
-    mtu="${mtu:-1400}"
+    while true; do
+      read -rp "Mieru MTU 大小 [1280-1500，回车默认 1400]: " mtu
+      mtu="${mtu:-1400}"
+      if [[ "${mtu}" =~ ^[1-9][0-9]*$ ]] && (( 10#${mtu} >= 1280 && 10#${mtu} <= 1500 )); then
+        mtu=$(( 10#${mtu} ))
+        break
+      fi
+      err "MTU 必须为 1280 到 1500 之间的整数"
+    done
   fi
+
+  # 转义所有字符串字段，彻底防御 YAML 注入
+  local esc_name esc_url esc_tok esc_cert_mode esc_flow esc_r_dest esc_r_sni esc_r_priv esc_r_sid
+  local esc_cert_file esc_key_file esc_cert_dom esc_cert_kl esc_dns_prov esc_cf_tok esc_fb
+  esc_name="$(yaml_escape "${node_name}")"
+  esc_url="$(yaml_escape "${panel_url}")"
+  esc_tok="$(yaml_escape "${panel_token}")"
+  esc_cert_mode="$(yaml_escape "${cert_mode}")"
+  esc_flow="$(yaml_escape "${vless_flow}")"
+  esc_r_dest="$(yaml_escape "${reality_dest}")"
+  esc_r_sni="$(yaml_escape "${reality_sni}")"
+  esc_r_priv="$(yaml_escape "${reality_priv}")"
+  esc_r_sid="$(yaml_escape "${reality_sid}")"
+  esc_cert_file="$(yaml_escape "${cert_file}")"
+  esc_key_file="$(yaml_escape "${key_file}")"
+  esc_cert_dom="$(yaml_escape "${cert_domain}")"
+  esc_cert_kl="$(yaml_escape "${cert_key_length}")"
+  esc_dns_prov="$(yaml_escape "${dns_provider}")"
+  esc_cf_tok="$(yaml_escape "${cf_token}")"
+  esc_fb="$(yaml_escape "${fallback_addr}")"
 
   local extra_lines=""
-  [[ -n "${cert_mode}" ]] && extra_lines+=$'\n'"    cert_mode: \"${cert_mode}\""
-  [[ -n "${vless_flow}" ]] && extra_lines+=$'\n'"    flow: \"${vless_flow}\""
-  if [[ -n "${reality_dest}" || -n "${reality_priv}" ]]; then
+  [[ -n "${esc_cert_mode}" ]] && extra_lines+=$'\n'"    cert_mode: \"${esc_cert_mode}\""
+  [[ -n "${esc_flow}" ]] && extra_lines+=$'\n'"    flow: \"${esc_flow}\""
+  if [[ -n "${esc_r_dest}" || -n "${esc_r_priv}" ]]; then
     extra_lines+=$'\n'"    reality:"
-    [[ -n "${reality_dest}" ]] && extra_lines+=$'\n'"      dest: \"${reality_dest}\""
-    [[ -n "${reality_sni}" ]] && extra_lines+=$'\n'"      server_names:"$'\n'"        - \"${reality_sni}\""
-    [[ -n "${reality_priv}" ]] && extra_lines+=$'\n'"      private_key: \"${reality_priv}\""
-    [[ -n "${reality_sid}" ]] && extra_lines+=$'\n'"      short_ids:"$'\n'"        - \"${reality_sid}\""
+    [[ -n "${esc_r_dest}" ]] && extra_lines+=$'\n'"      dest: \"${esc_r_dest}\""
+    [[ -n "${esc_r_sni}" ]] && extra_lines+=$'\n'"      server_names:"$'\n'"        - \"${esc_r_sni}\""
+    [[ -n "${esc_r_priv}" ]] && extra_lines+=$'\n'"      private_key: \"${esc_r_priv}\""
+    [[ -n "${esc_r_sid}" ]] && extra_lines+=$'\n'"      short_ids:"$'\n'"        - \"${esc_r_sid}\""
   fi
-  [[ -n "${cert_file}" ]] && extra_lines+=$'\n'"    cert_file: \"${cert_file}\""
-  [[ -n "${key_file}" ]] && extra_lines+=$'\n'"    key_file: \"${key_file}\""
-  [[ -n "${cert_domain}" ]] && extra_lines+=$'\n'"    cert_domain: \"${cert_domain}\""
-  [[ -n "${cert_key_length}" ]] && extra_lines+=$'\n'"    cert_key_length: \"${cert_key_length}\""
-  [[ -n "${dns_provider}" ]] && extra_lines+=$'\n'"    dns_provider: \"${dns_provider}\""
-  if [[ -n "${cf_token}" ]]; then
-    extra_lines+=$'\n'"    dns_env:"$'\n'"      CF_DNS_API_TOKEN: \"${cf_token}\""
+  [[ -n "${esc_cert_file}" ]] && extra_lines+=$'\n'"    cert_file: \"${esc_cert_file}\""
+  [[ -n "${esc_key_file}" ]] && extra_lines+=$'\n'"    key_file: \"${esc_key_file}\""
+  [[ -n "${esc_cert_dom}" ]] && extra_lines+=$'\n'"    cert_domain: \"${esc_cert_dom}\""
+  [[ -n "${esc_cert_kl}" ]] && extra_lines+=$'\n'"    cert_key_length: \"${esc_cert_kl}\""
+  [[ -n "${esc_dns_prov}" ]] && extra_lines+=$'\n'"    dns_provider: \"${esc_dns_prov}\""
+  if [[ -n "${esc_cf_tok}" ]]; then
+    extra_lines+=$'\n'"    dns_env:"$'\n'"      CF_DNS_API_TOKEN: \"${esc_cf_tok}\""
   fi
-  [[ -n "${fallback_addr}" ]] && extra_lines+=$'\n'"    fallback_addr: \"${fallback_addr}\""
+  [[ -n "${esc_fb}" ]] && extra_lines+=$'\n'"    fallback_addr: \"${esc_fb}\""
   [[ "${node_type}" == "mieru" ]] && extra_lines+=$'\n'"    mtu: ${mtu}"
 
-  local tmp_cfg mem_limit
+  local tmp_cfg="" tmp_blk="" mem_limit
   tmp_cfg="$(mktemp "${CONF_DIR}/.config.wizard.XXXXXX")"
-  chmod 0600 "${tmp_cfg}"
+  tmp_blk="$(mktemp "${CONF_DIR}/.config.nodeblk.XXXXXX")"
+  trap 'rm -f -- "${tmp_cfg:-}" "${tmp_blk:-}"' RETURN
+  chmod 0600 "${tmp_cfg}" "${tmp_blk}"
   mem_limit="$(detect_gomemlimit)"
+
+  cat > "${tmp_blk}" <<EOF
+  - name: "${esc_name}"
+    panel_url: "${esc_url}"
+    panel_token: "${esc_tok}"
+    node_id: "${node_ids}"
+    node_type: "${node_type}"
+    report_mode: auto
+    pull_interval: 60
+    push_interval: 60${extra_lines}
+    tcp_idle_timeout: 5m
+    udp_idle_timeout: 2m
+    block_private_ip: true
+    block_bt: true
+    enforce_device_limit: true
+EOF
 
   if [[ "${mode}" == "init" ]]; then
     cat > "${tmp_cfg}" <<EOF
@@ -591,6 +712,7 @@ log:
   format: text
 
 cache_dir: ${CACHE_DIR}
+cache_max_age: 24h
 
 runtime:
   gomemlimit: ${mem_limit}
@@ -611,39 +733,11 @@ audit:
   sniff: true
 
 nodes:
-  - name: "${node_name}"
-    panel_url: "${panel_url}"
-    panel_token: "${panel_token}"
-    node_id: "${node_ids}"
-    node_type: "${node_type}"
-    report_mode: auto
-    pull_interval: 60
-    push_interval: 60${extra_lines}
-    tcp_idle_timeout: 5m
-    udp_idle_timeout: 2m
-    block_private_ip: true
-    block_bt: true
-    enforce_device_limit: true
 EOF
+    cat "${tmp_blk}" >> "${tmp_cfg}"
   else
-    cp "${CONF_FILE}" "${tmp_cfg}"
-    [[ -n "$(tail -c 1 "${tmp_cfg}" 2>/dev/null || true)" ]] && echo "" >> "${tmp_cfg}"
-    cat >> "${tmp_cfg}" <<EOF
-
-  - name: "${node_name}"
-    panel_url: "${panel_url}"
-    panel_token: "${panel_token}"
-    node_id: "${node_ids}"
-    node_type: "${node_type}"
-    report_mode: auto
-    pull_interval: 60
-    push_interval: 60${extra_lines}
-    tcp_idle_timeout: 5m
-    udp_idle_timeout: 2m
-    block_private_ip: true
-    block_bt: true
-    enforce_device_limit: true
-EOF
+    append_node_block_safely "${CONF_FILE}" "${tmp_blk}" "${tmp_cfg}"
+    chmod 0600 "${tmp_cfg}"
   fi
 
   info "正在离线校验生成的新配置..."
@@ -651,13 +745,9 @@ EOF
   if check_out="$("${BIN_PATH}" -check -c "${tmp_cfg}" 2>&1)"; then
     ok "校验通过：${check_out}"
     if [[ -f "${CONF_FILE}" ]]; then
-      cp "${CONF_FILE}" "${CONF_FILE}.bak"
-      chown root:"${SERVICE_NAME}" "${CONF_FILE}.bak" 2>/dev/null || true
-      chmod 0640 "${CONF_FILE}.bak"
+      install -m 0640 -o root -g "${SERVICE_NAME}" "${CONF_FILE}" "${CONF_FILE}.bak"
     fi
-    mv "${tmp_cfg}" "${CONF_FILE}"
-    chown root:"${SERVICE_NAME}" "${CONF_FILE}" 2>/dev/null || true
-    chmod 0640 "${CONF_FILE}"
+    install -m 0640 -o root -g "${SERVICE_NAME}" "${tmp_cfg}" "${CONF_FILE}"
     ok "已写入 ${CONF_FILE}"
     read -rp "是否立即启动 / 重启 ${SERVICE_NAME}？[Y/n]: " ans
     if [[ ! "${ans}" =~ ^[Nn]$ ]]; then
@@ -666,7 +756,6 @@ EOF
   else
     err "生成配置校验失败：${check_out}"
     err "线上配置未被修改，请检查输入（例如是否与已有节点 node_id 重复）。"
-    rm -f "${tmp_cfg}"
     return 1
   fi
 }
@@ -683,45 +772,80 @@ cmd_update() {
     esac
   done
 
-  local local_tag latest_tag
+  if [[ "${target_version}" != "latest" && ! "${target_version}" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+    err "非法的目标版本标签: ${target_version}"
+    return 1
+  fi
+
+  local local_tag resolved_tag
   local_tag="$(get_local_tag)"
   info "当前本地版本: ${local_tag:-未安装}"
 
   if [[ "${target_version}" == "latest" ]]; then
-    info "正在查询 GitHub (${GH_REPO}) 最新正式版..."
-    latest_tag="$(curl -qfsSL --connect-timeout 10 "https://api.github.com/repos/${GH_REPO}/releases/latest" 2>/dev/null \
-      | awk -F'"' '/"tag_name":/ {print $4; exit}' || true)"
-    if [[ -n "${latest_tag}" ]]; then
-      info "GitHub 最新版本: ${latest_tag}"
-      if [[ "${local_tag}" == "${latest_tag}" && "${auto_yes}" != "true" ]]; then
-        ok "当前已是最新版本 (${latest_tag})！"
-        read -rp "是否仍要强制重新下载覆盖安装？[y/N]: " ans
-        [[ ! "${ans}" =~ ^[Yy]$ ]] && return 0
-      fi
-    else
-      warn "查询 GitHub API 失败（可能受限流），将直接尝试下载 releases/latest"
+    info "正在解析 GitHub (${GH_REPO}) 最新不可变 Release 标签..."
+    local eff_url
+    eff_url="$(curl -qfsSLI --retry 3 --connect-timeout 15 --proto '=https' -o /dev/null -w '%{url_effective}' "https://github.com/${GH_REPO}/releases/latest" 2>/dev/null || true)"
+    resolved_tag="${eff_url##*/}"
+    if [[ -z "${resolved_tag}" || "${resolved_tag}" == "latest" || "${resolved_tag}" == "releases" ]]; then
+      resolved_tag="$(curl -qfsSL --connect-timeout 10 --proto '=https' "https://api.github.com/repos/${GH_REPO}/releases/latest" 2>/dev/null \
+        | awk -F'"' '/"tag_name":/ {print $4; exit}' || true)"
+    fi
+    if [[ -z "${resolved_tag}" || ! "${resolved_tag}" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+      err "无法解析 ${GH_REPO} 最新正式版标签，拒绝从可变分支下载升级脚本！"
+      return 1
+    fi
+    info "GitHub 最新正式版: ${resolved_tag}"
+    if [[ "${local_tag}" == "${resolved_tag}" && "${auto_yes}" != "true" ]]; then
+      ok "当前已是最新版本 (${resolved_tag})！"
+      read -rp "是否仍要强制重新下载覆盖安装？[y/N]: " ans
+      [[ ! "${ans}" =~ ^[Yy]$ ]] && return 0
     fi
   else
-    info "目标指定版本: ${target_version}"
+    resolved_tag="${target_version}"
+    info "目标指定版本: ${resolved_tag}"
   fi
 
   if [[ "${auto_yes}" != "true" ]]; then
-    read -rp "确认保留现有配置并升级到 ${latest_tag:-${target_version}}？[Y/n]: " ans
+    read -rp "确认保留现有配置并升级到 ${resolved_tag}？[Y/n]: " ans
     [[ "${ans}" =~ ^[Nn]$ ]] && return 0
   fi
 
-  local installer_tmp rc=0
-  installer_tmp="$(mktemp)"
-  if curl -qfsSL --retry 3 --connect-timeout 15 --proto '=https' \
-    -o "${installer_tmp}" \
-    "https://raw.githubusercontent.com/${GH_REPO}/main/scripts/install.sh"; then
-    bash "${installer_tmp}" --repo "${GH_REPO}" --version "${target_version}" || rc=$?
-  else
-    err "下载安装脚本失败，请检查 VPS 访问 GitHub 的网络连通性"
-    rc=1
+  local tmp_dir="" base_url expected_sha actual_sha
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf -- "${tmp_dir:-}"' RETURN
+
+  base_url="https://github.com/${GH_REPO}/releases/download/${resolved_tag}"
+  info "正在从不可变发布页 ${resolved_tag} 下载并校验 install.sh..."
+  if ! curl -qfsSL --retry 3 --connect-timeout 15 --proto '=https' -o "${tmp_dir}/install.sh" "${base_url}/install.sh"; then
+    err "下载 ${base_url}/install.sh 失败"
+    return 1
   fi
-  rm -f -- "${installer_tmp}"
-  return "${rc}"
+  if ! curl -qfsSL --retry 3 --connect-timeout 15 --proto '=https' -o "${tmp_dir}/sha256sums.txt" "${base_url}/sha256sums.txt"; then
+    err "下载 ${base_url}/sha256sums.txt 失败（Fail-Closed，中止升级）"
+    return 1
+  fi
+
+  # 强制校验 install.sh 的 SHA-256（若发布页包含 install.sh 记录则必须 100% 匹配，Fail-Closed）
+  expected_sha="$(awk '($2 == "install.sh" || $2 == "*install.sh") {print $1; exit}' "${tmp_dir}/sha256sums.txt")"
+  if [[ -z "${expected_sha}" || ! "${expected_sha}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    err "sha256sums.txt 中缺少 install.sh 校验和，拒绝执行未经校验的安装脚本（Fail-Closed）！"
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "${tmp_dir}/install.sh" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_sha="$(shasum -a 256 "${tmp_dir}/install.sh" | awk '{print $1}')"
+  else
+    err "缺少 sha256sum / shasum，无法校验 install.sh"
+    return 1
+  fi
+  if [[ "${expected_sha,,}" != "${actual_sha,,}" ]]; then
+    err "install.sh SHA-256 校验失败! 期望=${expected_sha} 实际=${actual_sha}"
+    return 1
+  fi
+  ok "install.sh SHA-256 校验通过: ${actual_sha}"
+
+  bash "${tmp_dir}/install.sh" --repo "${GH_REPO}" --version "${resolved_tag}"
 }
 
 cmd_uninstall() {
@@ -733,7 +857,11 @@ cmd_uninstall() {
   systemctl disable --now "${SERVICE_NAME}" 2>/dev/null || true
   rm -f "${UNIT_FILE}"
   systemctl daemon-reload 2>/dev/null || true
-  rm -f "${BIN_PATH}" "${CLI_PATH}"
+  rm -f "${BIN_PATH}" "${BIN_PATH}.prev" "${CLI_PATH}"
+
+  if command -v nft >/dev/null 2>&1; then
+    nft delete table inet xnode_hy2 2>/dev/null || true
+  fi
 
   if [[ -d "${CONF_DIR}" ]]; then
     read -rp "是否同时删除配置目录 ${CONF_DIR} 与缓存目录 /var/lib/xiaov2b-node？[y/N，默认保留]: " del_conf
@@ -761,14 +889,14 @@ xnode - xiaov2b-node 零 sing-box 多协议节点控制面板
   xnode report                  查看最近上报 / 热更新 / 冷启动 / 告警摘要
   xnode add                     向导式配置或追加节点（支持 6 协议与 39,37,38）
   xnode edit                    使用编辑器修改 config.yml（保存前自动校验）
-  xnode config                  查看脱敏后的当前配置文件
+  xnode config                  查看脱敏后的当前配置文件（Go YAML AST 脱敏）
   xnode check                   离线校验配置文件并列出全部节点
   xnode cert                    查看自动申请/托管的 TLS 证书有效期与状态
   xnode reality-key             一键生成 VLESS REALITY X25519 密钥对与 ShortID
   xnode dns-test <domain>       测试流媒体/AI 域名解锁 DNS 命中与解析结果
   xnode porthop <a-b> <port>    生成/应用 Hysteria2 UDP 端口跳跃 DNAT 规则
-  xnode update [--version v]    一键检查并升级至 GitHub 最新 Release
-  xnode uninstall               卸载服务与控制面板
+  xnode update [--version v]    从不可变 Release Tag 验签升级至最新版本
+  xnode uninstall               卸载服务、控制面板与端口跳跃规则
   xnode version                 查看当前版本
 EOF
 }

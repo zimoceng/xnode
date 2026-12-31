@@ -17,16 +17,19 @@ import (
 
 	"xiaov2b-node/internal/audit"
 	"xiaov2b-node/internal/limiter"
+	"xiaov2b-node/internal/outbound"
 	"xiaov2b-node/internal/panel"
 	"xiaov2b-node/internal/protocol"
 )
 
+const maxQUICSessionsPerUser = 16
+
 // Server wraps official apernet/hysteria/core/v2 (v2.14.1) + extras/v2/obfs (Salamander)
 // with ZERO fork and ZERO sing dependency:
-//   - Dynamic atomic Authenticator
-//   - Per-user Outbound via RequestInfo{AuthID, ClientAddr} (speed limit, device limit, DNS unlock, SSRF, SOCKS5 chain)
+//   - Dynamic atomic Authenticator with per-user QUIC session cap & compact 1C1G QUIC windows
+//   - Pre-dial Limiter admission via RequestInfo{AuthID, ClientAddr}
 //   - Instant per-user stream & QUIC session eviction via TraceStream + TrafficLogger
-//   - First-packet BT & SNI/Host sniffing via RequestHook
+//   - Multi-chunk first-packet BT & SNI/Host sniffing via RequestHook + per-packet UDP BT checks
 type Server struct {
 	deps protocol.Deps
 
@@ -35,14 +38,16 @@ type Server struct {
 	rawConn       net.PacketConn
 	listenSummary string
 	streams       map[hyserver.HyStream]string // active stream -> user UUID
+	quicSessions  map[string]int               // user UUID -> active QUIC sessions
 	cancel        context.CancelFunc
 	ctx           context.Context
 }
 
 func New(deps protocol.Deps) *Server {
 	return &Server{
-		deps:    deps,
-		streams: make(map[hyserver.HyStream]string, 128),
+		deps:         deps,
+		streams:      make(map[hyserver.HyStream]string, 128),
+		quicSessions: make(map[string]int, 128),
 	}
 }
 
@@ -80,12 +85,18 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 
 	var pktConn net.PacketConn = rawUDP
 	obfsMode := strings.ToLower(strings.TrimSpace(s.deps.PanelConfig.Obfs))
-	obfsPass := strings.TrimSpace(s.deps.NodeConfig.ObfsPassword)
+	localObfsPass := strings.TrimSpace(s.deps.NodeConfig.ObfsPassword)
+	obfsPass := localObfsPass
 	if obfsPass == "" {
 		obfsPass = strings.TrimSpace(s.deps.PanelConfig.ObfsPassword)
 	}
 	obfsDesc := "plain-QUIC"
-	if (obfsMode == "salamander" || obfsPass != "") && obfsPass != "" {
+	if obfsMode == "salamander" || localObfsPass != "" {
+		if obfsPass == "" {
+			cancel()
+			_ = rawUDP.Close()
+			return errors.New("hysteria2 obfs=salamander configured without obfs_password")
+		}
 		wrapped, err := obfs.WrapPacketConnSalamander(rawUDP, []byte(obfsPass))
 		if err != nil {
 			cancel()
@@ -113,9 +124,16 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 		bwCfg.MaxRx = uint64(s.deps.PanelConfig.DownMbps) * 125000
 	}
 
+	// Clamp UDPIdleTimeout strictly to upstream apernet/hysteria's required [2s, 600s] bounds.
 	udpIdle := s.deps.UDPIdleTimeout
 	if udpIdle <= 0 {
 		udpIdle = 2 * time.Minute
+	}
+	if udpIdle < 2*time.Second {
+		udpIdle = 2 * time.Second
+	}
+	if udpIdle > 600*time.Second {
+		udpIdle = 600 * time.Second
 	}
 
 	s.mu.Lock()
@@ -125,7 +143,15 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 	s.mu.Unlock()
 
 	srv, err := hyserver.NewServer(&hyserver.Config{
-		TLSConfig:             hyTLS,
+		TLSConfig: hyTLS,
+		QUICConfig: hyserver.QUICConfig{
+			InitialStreamReceiveWindow:     1 << 20, // 1 MiB (compact for 1C1G VPS)
+			MaxStreamReceiveWindow:         4 << 20, // 4 MiB
+			InitialConnectionReceiveWindow: 2 << 20, // 2 MiB
+			MaxConnectionReceiveWindow:     8 << 20, // 8 MiB
+			MaxIdleTimeout:                 30 * time.Second,
+			MaxIncomingStreams:             256,
+		},
 		Conn:                  pktConn,
 		BandwidthConfig:       bwCfg,
 		IgnoreClientBandwidth: bool(s.deps.PanelConfig.IgnoreCliBW),
@@ -210,6 +236,12 @@ func (s *Server) Authenticate(_ net.Addr, auth string, _ uint64) (bool, string) 
 	if uuid == "" || !s.deps.Limiter.IsActive(uuid) {
 		return false, ""
 	}
+	s.mu.RLock()
+	activeSess := s.quicSessions[uuid]
+	s.mu.RUnlock()
+	if activeSess >= maxQUICSessionsPerUser {
+		return false, ""
+	}
 	return true, uuid
 }
 
@@ -221,7 +253,19 @@ func (s *Server) LogTraffic(id string, _, _ uint64) bool {
 	return s.deps.Limiter.IsActive(id)
 }
 
-func (s *Server) LogOnlineState(_ string, _ bool) {}
+func (s *Server) LogOnlineState(id string, online bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if online {
+		s.quicSessions[id]++
+	} else {
+		if cur := s.quicSessions[id]; cur <= 1 {
+			delete(s.quicSessions, id)
+		} else {
+			s.quicSessions[id] = cur - 1
+		}
+	}
+}
 
 func (s *Server) TraceStream(stream hyserver.HyStream, stats *hyserver.StreamStats) {
 	if stats == nil || !s.deps.Limiter.IsActive(stats.AuthID) {
@@ -250,34 +294,27 @@ func (h *hy2Hook) Check(_ bool, _ string) bool {
 }
 
 func (h *hy2Hook) TCP(stream hyserver.HyStream, reqAddr *string) ([]byte, error) {
-	// Peek first chunk with short deadline so server-speaks-first protocols (SSH/SMTP) don't stall!
-	_ = stream.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	buf := make([]byte, 2048)
-	n, err := stream.Read(buf)
+	// Bounded multi-chunk reassembly defeats 1-byte TCP splits and PQ TLS ClientHellos while
+	// keeping server-speaks-first protocols (SSH/SMTP) responsive via short 250ms timeout.
+	_ = stream.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	first, err := audit.ReadSniffBuffer(stream)
 	_ = stream.SetReadDeadline(time.Time{})
-	if n == 0 {
+	if len(first) == 0 {
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			return nil, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, errors.New("connection closed")
 		}
 		return nil, nil
 	}
-	first := buf[:n]
-	if h.s.deps.Dialer.BlockBT && audit.IsPlaintextBT(first) {
-		return nil, errors.New("blocked plaintext BitTorrent")
+	if err := h.s.deps.Dialer.InspectFirstPayload(first); err != nil {
+		return nil, errors.New("blocked by policy")
 	}
 	if h.s.deps.Dialer.Sniff {
-		if sniffed, _ := audit.SniffHost(first); sniffed != "" {
-			if err := h.s.deps.Dialer.CheckDomain(sniffed); err != nil {
-				return nil, err
-			}
-			// Replace raw IP reqAddr with sniffed domain so DNS unlock & SOCKS5 chain apply!
-			if reqAddr != nil {
-				if host, p, sErr := net.SplitHostPort(*reqAddr); sErr == nil && net.ParseIP(host) != nil {
-					*reqAddr = net.JoinHostPort(sniffed, p)
-				}
+		if sniffed, _ := audit.SniffHost(first); sniffed != "" && reqAddr != nil {
+			if host, p, sErr := net.SplitHostPort(*reqAddr); sErr == nil && net.ParseIP(host) != nil {
+				*reqAddr = net.JoinHostPort(sniffed, p)
 			}
 		}
 	}
@@ -288,7 +325,7 @@ func (h *hy2Hook) UDP(packets [][]byte, _ *string) (bool, error) {
 	if h.s.deps.Dialer.BlockBT {
 		for _, p := range packets {
 			if audit.IsPlaintextBT(p) {
-				return true, errors.New("blocked plaintext BitTorrent UDP/DHT")
+				return true, errors.New("blocked by policy")
 			}
 		}
 	}
@@ -297,69 +334,135 @@ func (h *hy2Hook) UDP(packets [][]byte, _ *string) (bool, error) {
 
 // --- hyserver.Outbound (uses v2.14.1 RequestInfo{AuthID, ClientAddr}!) ---
 
+// hyPreDialCloser allows registering a connection with Limiter BEFORE outbound dialing so
+// evicted or over-limit users can never trigger outbound DNS/TCP scans, and mid-dial eviction cancels DialTCP!
+type hyPreDialCloser struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	conn   net.Conn
+	closed bool
+}
+
+func (c *hyPreDialCloser) attach(conn net.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.conn = conn
+	return true
+}
+
+func (c *hyPreDialCloser) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.cancel
+	conn := c.conn
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		return conn.Close()
+	}
+	return nil
+}
+
 func (s *Server) TCP(info *hyserver.RequestInfo, reqAddr string) (net.Conn, error) {
+	if info == nil {
+		return nil, errors.New("unauthorized")
+	}
 	host, portStr, err := net.SplitHostPort(reqAddr)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid destination")
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
-		return nil, fmt.Errorf("invalid port %q", portStr)
+		return nil, errors.New("invalid destination port")
 	}
 
 	s.mu.RLock()
-	ctx := s.ctx
+	baseCtx := s.ctx
 	s.mu.RUnlock()
-	if ctx == nil {
-		ctx = context.Background()
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
-
-	targetConn, err := s.deps.Dialer.DialTCP(ctx, host, port)
-	if err != nil {
-		return nil, err
-	}
+	dialCtx, cancelDial := context.WithCancel(baseCtx)
+	closer := &hyPreDialCloser{cancel: cancelDial}
 
 	clientIP := ""
-	if info != nil && info.ClientAddr != nil {
+	if info.ClientAddr != nil {
 		clientIP = info.ClientAddr.String()
 	}
-	handle, err := s.deps.Limiter.RegisterConn(info.AuthID, clientIP, targetConn)
+	// Admit & reserve Limiter quota BEFORE dialing outbound!
+	handle, err := s.deps.Limiter.RegisterConn(info.AuthID, clientIP, closer)
 	if err != nil {
-		_ = targetConn.Close()
-		return nil, err
+		cancelDial()
+		return nil, errors.New("connection limit exceeded")
 	}
+
+	targetConn, err := s.deps.Dialer.DialTCP(dialCtx, host, port)
+	cancelDial()
+	if err != nil {
+		handle.Release()
+		return nil, errors.New("connection failed")
+	}
+	if !closer.attach(targetConn) {
+		_ = targetConn.Close()
+		handle.Release()
+		return nil, errors.New("connection closed")
+	}
+
 	return &hyOutboundTCPConn{
-		Conn:   targetConn,
-		handle: handle,
-		ctx:    ctx,
+		Conn:        targetConn,
+		handle:      handle,
+		ctx:         baseCtx,
+		idleTimeout: s.deps.TCPIdleTimeout,
 	}, nil
 }
 
-func (s *Server) UDP(info *hyserver.RequestInfo, _ string) (hyserver.UDPConn, error) {
+func (s *Server) UDP(info *hyserver.RequestInfo, reqAddr string) (hyserver.UDPConn, error) {
+	if info == nil {
+		return nil, errors.New("unauthorized")
+	}
 	s.mu.RLock()
 	ctx := s.ctx
 	s.mu.RUnlock()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	// Pre-validate reqAddr (domain & SSRF) BEFORE allocating a UDP socket or reserving quota!
+	if reqAddr != "" {
+		host, portStr, err := net.SplitHostPort(reqAddr)
+		if err != nil {
+			return nil, errors.New("invalid destination")
+		}
+		if port, err := strconv.Atoi(portStr); err != nil || port <= 0 || port > 65535 {
+			return nil, errors.New("invalid destination port")
+		}
+		if _, err := s.deps.Dialer.ResolveAndCheckIP(ctx, host); err != nil {
+			return nil, errors.New("blocked destination")
+		}
 	}
 
 	pc, err := net.ListenUDP("udp", nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("connection failed")
 	}
 	clientIP := ""
-	if info != nil && info.ClientAddr != nil {
+	if info.ClientAddr != nil {
 		clientIP = info.ClientAddr.String()
 	}
 	handle, err := s.deps.Limiter.RegisterConn(info.AuthID, clientIP, pc)
 	if err != nil {
 		_ = pc.Close()
-		return nil, err
+		return nil, errors.New("connection limit exceeded")
 	}
 	if err := handle.AcquireUDPSession(); err != nil {
 		handle.Release()
 		_ = pc.Close()
-		return nil, err
+		return nil, errors.New("udp session limit exceeded")
 	}
 	return &hyOutboundUDPConn{
 		pc:     pc,
@@ -371,26 +474,34 @@ func (s *Server) UDP(info *hyserver.RequestInfo, _ string) (hyserver.UDPConn, er
 
 func (s *Server) CheckUDP(info *hyserver.RequestInfo, reqAddr string) error {
 	if info == nil || !s.deps.Limiter.IsActive(info.AuthID) {
-		return errors.New("user not active")
+		return errors.New("unauthorized")
 	}
 	host, _, err := net.SplitHostPort(reqAddr)
 	if err != nil {
-		return err
+		return errors.New("invalid destination")
 	}
-	return s.deps.Dialer.CheckDomain(host)
+	if err := s.deps.Dialer.CheckDomain(host); err != nil {
+		return errors.New("blocked destination")
+	}
+	return nil
 }
 
 // hyOutboundTCPConn wraps the TARGET-facing net.Conn returned by Outbound.TCP:
-//   - Write() sends client->target bytes => RecordUpload
+//   - Write() sends client->target bytes => RecordUpload (post-write actual bytes!)
 //   - Read() receives target->client bytes => RecordDownload
+//   - Enforces node TCPIdleTimeout on target reads & writes.
 type hyOutboundTCPConn struct {
 	net.Conn
-	handle *limiter.UserHandle
-	ctx    context.Context
-	once   sync.Once
+	handle      *limiter.UserHandle
+	ctx         context.Context
+	idleTimeout time.Duration
+	once        sync.Once
 }
 
 func (c *hyOutboundTCPConn) Read(p []byte) (int, error) {
+	if c.idleTimeout > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.idleTimeout))
+	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		if wErr := c.handle.RecordDownload(c.ctx, n); wErr != nil {
@@ -401,12 +512,16 @@ func (c *hyOutboundTCPConn) Read(p []byte) (int, error) {
 }
 
 func (c *hyOutboundTCPConn) Write(p []byte) (int, error) {
-	if len(p) > 0 {
-		if wErr := c.handle.RecordUpload(c.ctx, len(p)); wErr != nil {
-			return 0, wErr
+	if c.idleTimeout > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idleTimeout))
+	}
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		if wErr := c.handle.RecordUpload(c.ctx, n); wErr != nil {
+			return n, wErr
 		}
 	}
-	return c.Conn.Write(p)
+	return n, err
 }
 
 func (c *hyOutboundTCPConn) Close() error {
@@ -419,11 +534,9 @@ func (c *hyOutboundTCPConn) Close() error {
 type hyOutboundUDPConn struct {
 	pc     *net.UDPConn
 	handle *limiter.UserHandle
-	dialer interface {
-		ResolveAndCheckIP(ctx context.Context, host string) (net.IP, error)
-	}
-	ctx  context.Context
-	once sync.Once
+	dialer *outbound.Dialer
+	ctx    context.Context
+	once   sync.Once
 }
 
 func (u *hyOutboundUDPConn) ReadFrom(b []byte) (int, string, error) {
@@ -438,17 +551,21 @@ func (u *hyOutboundUDPConn) ReadFrom(b []byte) (int, string, error) {
 }
 
 func (u *hyOutboundUDPConn) WriteTo(b []byte, addr string) (int, error) {
+	// Enforce plaintext BT/DHT/Tracker check on EVERY UDP datagram (closing packet-2 bypass!).
+	if u.dialer.BlockBT && audit.IsPlaintextBT(b) {
+		return 0, errors.New("blocked by policy")
+	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return 0, err
+		return 0, errors.New("invalid destination")
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
-		return 0, fmt.Errorf("invalid udp port %q", portStr)
+		return 0, errors.New("invalid destination port")
 	}
 	ip, err := u.dialer.ResolveAndCheckIP(u.ctx, host)
 	if err != nil {
-		return 0, err
+		return 0, errors.New("blocked destination")
 	}
 	if wErr := u.handle.RecordUpload(u.ctx, len(b)); wErr != nil {
 		return 0, wErr

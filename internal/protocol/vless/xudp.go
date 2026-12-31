@@ -79,7 +79,29 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 		}
 	}
 
+	// closeSessionIfMatch only removes and releases quota if xs is STILL the active entry for xs.id,
+	// preventing stale reader goroutines from killing a replacement session reusing the same sid!
+	closeSessionIfMatch := func(target *xudpSession) bool {
+		sessMu.Lock()
+		cur, ok := sessions[target.id]
+		if ok && cur == target {
+			delete(sessions, target.id)
+		} else {
+			ok = false
+		}
+		sessMu.Unlock()
+		if ok {
+			target.close()
+			handle.ReleaseUDPSession()
+		}
+		return ok
+	}
+
 	defer func() {
+		// Unblock any stalled stream.Write inside reply goroutines BEFORE wg.Wait()!
+		_ = stream.SetWriteDeadline(time.Now())
+		_ = stream.Close()
+
 		sessMu.Lock()
 		all := make([]*xudpSession, 0, len(sessions))
 		for sid, xs := range sessions {
@@ -97,6 +119,7 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 	sendReply := func(sid uint16, from *net.UDPAddr, payload []byte) error {
 		frame := encodeXUDPReplyFrame(sid, from, payload)
 		writeMu.Lock()
+		_ = stream.SetWriteDeadline(time.Now().Add(idle))
 		_, err := stream.Write(frame)
 		writeMu.Unlock()
 		return err
@@ -109,6 +132,7 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 		endFrame[4] = xudpStatusEnd
 		endFrame[5] = 0
 		writeMu.Lock()
+		_ = stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		_, _ = stream.Write(endFrame[:])
 		writeMu.Unlock()
 	}
@@ -118,8 +142,9 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 		go func() {
 			defer wg.Done()
 			defer func() {
-				closeSession(xs.id)
-				sendEnd(xs.id)
+				if closeSessionIfMatch(xs) {
+					sendEnd(xs.id)
+				}
 			}()
 			buf := make([]byte, 65536)
 			for {
@@ -128,10 +153,14 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 				if err != nil {
 					return
 				}
+				if n > 65535 {
+					continue
+				}
 				if wErr := handle.RecordDownload(ctx, n); wErr != nil {
 					return
 				}
 				if wErr := sendReply(xs.id, fromAddr, buf[:n]); wErr != nil {
+					_ = stream.SetWriteDeadline(time.Now())
 					_ = stream.Close()
 					return
 				}

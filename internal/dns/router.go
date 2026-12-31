@@ -1,11 +1,13 @@
 package dns
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -20,7 +22,17 @@ import (
 	"xiaov2b-node/internal/config"
 )
 
+const (
+	maxDNSCacheEntries = 8192
+	edns0UDPSize       = 1232
+)
+
+var (
+	errAuthoritativeEmpty = errors.New("dns authoritative NXDOMAIN/NODATA")
+)
+
 type cacheEntry struct {
+	key       string
 	ips       []net.IP
 	expiresAt time.Time
 	negative  bool
@@ -38,10 +50,17 @@ type watchedFile struct {
 	mtime time.Time
 }
 
+type inflightCall struct {
+	done chan struct{}
+	ip   net.IP
+	err  error
+}
+
 // Router resolves hostnames with:
 //   - Single-pass domain-unlock routing (reversed-label Trie + exact map + keyword + bounded regex)
-//   - Per-upstream TTL caching respecting real DNS answer TTL clamped to [minTTL, maxTTL]
-//   - NXDOMAIN negative caching
+//   - Bounded LRU cache (immune to random-subdomain wipe-all DoS) + singleflight deduplication (P1-10)
+//   - Strict RFC 5452 DNS validation, EDNS0(1232B) + TC-to-TCP fallback, per-server failover timeouts
+//   - Negative caching strictly for authoritative NXDOMAIN / NODATA (never transient SERVFAIL/timeouts)
 //   - Automatic hot-reload when external unlock rule_files change on disk
 type Router struct {
 	cfg      config.DNSConfig
@@ -56,13 +75,15 @@ type Router struct {
 	groups  []unlockGroup
 	matcher atomic.Pointer[audit.DomainMatcher]
 
-	mu           sync.RWMutex
-	cache        map[string]cacheEntry // "<groupID>|<domain>" -> entry
+	mu           sync.Mutex
+	cacheMap     map[string]*list.Element
+	cacheLRU     *list.List
+	inflight     map[string]*inflightCall
 	files        []watchedFile
 	lastFileScan atomic.Int64 // unix seconds
 }
 
-// NewRouter constructs a DNS router with unlock rules and upstream TTL caching.
+// NewRouter constructs a hardened DNS router with unlock rules, LRU caching, and RFC 5452 validation.
 func NewRouter(cfg config.DNSConfig, logger *slog.Logger) (*Router, error) {
 	r := &Router{
 		cfg:      cfg,
@@ -73,7 +94,9 @@ func NewRouter(cfg config.DNSConfig, logger *slog.Logger) (*Router, error) {
 		negTTL:   config.ParseDurationDefault(cfg.NegativeTTL, 15*time.Second),
 		timeout:  config.ParseDurationDefault(cfg.Timeout, 4*time.Second),
 		logger:   logger,
-		cache:    make(map[string]cacheEntry, 512),
+		cacheMap: make(map[string]*list.Element, 512),
+		cacheLRU: list.New(),
+		inflight: make(map[string]*inflightCall, 64),
 	}
 	if r.strategy == "" {
 		r.strategy = "prefer_ipv4"
@@ -140,9 +163,9 @@ func (r *Router) maybeReloadFiles() {
 	}
 	r.lastFileScan.Store(now)
 
-	r.mu.RLock()
+	r.mu.Lock()
 	files := append([]watchedFile(nil), r.files...)
-	r.mu.RUnlock()
+	r.mu.Unlock()
 	if len(files) == 0 {
 		return
 	}
@@ -165,7 +188,8 @@ func (r *Router) maybeReloadFiles() {
 	}
 	// Flush DNS cache so updated unlock rules take effect immediately.
 	r.mu.Lock()
-	r.cache = make(map[string]cacheEntry, 512)
+	r.cacheMap = make(map[string]*list.Element, 512)
+	r.cacheLRU.Init()
 	r.mu.Unlock()
 	if r.logger != nil {
 		r.logger.Info("dns unlock rule_files hot-reloaded")
@@ -187,7 +211,49 @@ func (r *Router) MatchUnlock(host string) (groupName, dnsServer string, groupID 
 	return g.name, g.server, g.id
 }
 
-// ResolveOne resolves host to a single net.IP respecting DNS unlock rules and IP family strategy.
+func (r *Router) getCache(key string, now time.Time) (cacheEntry, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	elem, ok := r.cacheMap[key]
+	if !ok {
+		return cacheEntry{}, false
+	}
+	ent := elem.Value.(*cacheEntry)
+	if !now.Before(ent.expiresAt) {
+		r.cacheLRU.Remove(elem)
+		delete(r.cacheMap, key)
+		return cacheEntry{}, false
+	}
+	r.cacheLRU.MoveToFront(elem)
+	return *ent, true
+}
+
+func (r *Router) storeCache(key string, entry cacheEntry) {
+	entry.key = key
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if elem, ok := r.cacheMap[key]; ok {
+		elem.Value = &entry
+		r.cacheLRU.MoveToFront(elem)
+		return
+	}
+	elem := r.cacheLRU.PushFront(&entry)
+	r.cacheMap[key] = elem
+
+	// Bounded LRU eviction: evict ONLY the oldest entry instead of wiping the entire table (P1-10)!
+	for r.cacheLRU.Len() > maxDNSCacheEntries {
+		back := r.cacheLRU.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*cacheEntry)
+		delete(r.cacheMap, old.key)
+		r.cacheLRU.Remove(back)
+	}
+}
+
+// ResolveOne resolves host to a single net.IP respecting DNS unlock rules, LRU cache, and singleflight.
 func (r *Router) ResolveOne(ctx context.Context, host string) (net.IP, error) {
 	host = strings.TrimSpace(host)
 	if ip := net.ParseIP(host); ip != nil {
@@ -202,16 +268,40 @@ func (r *Router) ResolveOne(ctx context.Context, host string) (net.IP, error) {
 	cacheKey := fmt.Sprintf("%d|%s", gid, dom)
 	now := time.Now()
 
-	r.mu.RLock()
-	entry, ok := r.cache[cacheKey]
-	r.mu.RUnlock()
-	if ok && now.Before(entry.expiresAt) {
+	if entry, ok := r.getCache(cacheKey, now); ok {
 		if entry.negative || len(entry.ips) == 0 {
 			return nil, fmt.Errorf("dns negative cache hit for %s", dom)
 		}
 		return entry.ips[0], nil
 	}
 
+	// Deduplicate concurrent misses for the same (groupID, domain) via singleflight.
+	r.mu.Lock()
+	if call, ok := r.inflight[cacheKey]; ok {
+		r.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.ip, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	r.inflight[cacheKey] = call
+	r.mu.Unlock()
+
+	ip, err := r.resolveUncached(ctx, dom, gid, unlockServer, cacheKey)
+
+	r.mu.Lock()
+	delete(r.inflight, cacheKey)
+	r.mu.Unlock()
+	call.ip = ip
+	call.err = err
+	close(call.done)
+	return ip, err
+}
+
+func (r *Router) resolveUncached(ctx context.Context, dom string, gid int, unlockServer, cacheKey string) (net.IP, error) {
 	strategy := r.strategy
 	var upstreams []string
 	if gid > 0 {
@@ -222,26 +312,38 @@ func (r *Router) ResolveOne(ctx context.Context, host string) (net.IP, error) {
 		upstreams = r.servers
 	}
 
-	qCtx, cancel := context.WithTimeout(ctx, r.timeout)
-	defer cancel()
-
+	now := time.Now()
 	var (
-		ips []net.IP
-		ttl time.Duration
-		err error
+		ips           []net.IP
+		ttl           time.Duration
+		authoritative bool
+		err           error
 	)
 	if len(upstreams) > 0 {
-		ips, ttl, err = r.queryUpstreams(qCtx, dom, upstreams, strategy)
+		ips, ttl, authoritative, err = r.queryUpstreams(ctx, dom, upstreams, strategy)
 	} else {
+		qCtx, cancel := context.WithTimeout(ctx, r.timeout)
 		ips, err = r.querySystem(qCtx, dom, strategy)
+		cancel()
 		ttl = r.minTTL
+		if err != nil {
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+				authoritative = true
+			}
+		} else if len(ips) == 0 {
+			authoritative = true
+		}
 	}
 
 	if err != nil || len(ips) == 0 {
-		r.storeCache(cacheKey, cacheEntry{
-			expiresAt: now.Add(r.negTTL),
-			negative:  true,
-		})
+		// ONLY negative-cache authoritative NXDOMAIN / NODATA; never cache transient SERVFAIL or timeouts (P1-10)!
+		if authoritative {
+			r.storeCache(cacheKey, cacheEntry{
+				expiresAt: now.Add(r.negTTL),
+				negative:  true,
+			})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -266,23 +368,6 @@ func (r *Router) clampTTL(ttl time.Duration) time.Duration {
 	return ttl
 }
 
-func (r *Router) storeCache(key string, entry cacheEntry) {
-	r.mu.Lock()
-	if len(r.cache) > 8192 {
-		now := time.Now()
-		for k, v := range r.cache {
-			if now.After(v.expiresAt) {
-				delete(r.cache, k)
-			}
-		}
-		if len(r.cache) > 8192 {
-			r.cache = make(map[string]cacheEntry, 512)
-		}
-	}
-	r.cache[key] = entry
-	r.mu.Unlock()
-}
-
 func (r *Router) querySystem(ctx context.Context, dom, strategy string) ([]net.IP, error) {
 	network := "ip"
 	if strategy == "ipv4_only" {
@@ -295,7 +380,7 @@ func (r *Router) querySystem(ctx context.Context, dom, strategy string) ([]net.I
 	return orderIPs(addrs, strategy), nil
 }
 
-func (r *Router) queryUpstreams(ctx context.Context, dom string, servers []string, strategy string) ([]net.IP, time.Duration, error) {
+func (r *Router) queryUpstreams(ctx context.Context, dom string, servers []string, strategy string) ([]net.IP, time.Duration, bool, error) {
 	qtypes := []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA}
 	if strategy == "ipv4_only" {
 		qtypes = []dnsmessage.Type{dnsmessage.TypeA}
@@ -303,99 +388,199 @@ func (r *Router) queryUpstreams(ctx context.Context, dom string, servers []strin
 		qtypes = []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeA}
 	}
 
+	// Give each upstream its own bounded timeout slice so a dead primary never starves fallback servers (P1-10).
+	perServerTimeout := r.timeout
+	if len(servers) > 1 {
+		perServerTimeout = r.timeout / time.Duration(len(servers))
+		if perServerTimeout < 1500*time.Millisecond {
+			perServerTimeout = 1500 * time.Millisecond
+		}
+	}
+
 	var (
-		allIPs  []net.IP
-		minTTL  time.Duration
-		lastErr error
+		allIPs        []net.IP
+		minTTL        time.Duration
+		lastErr       error
+		allAuthEmpty  = true
+		sawAuthAnswer = false
 	)
 	for _, qt := range qtypes {
+		qtGotAuthEmpty := false
 		for _, srv := range servers {
-			ips, ttl, err := exchangeDNSUDP(ctx, srv, dom, qt)
+			sCtx, cancel := context.WithTimeout(ctx, perServerTimeout)
+			ips, ttl, err := exchangeDNS(sCtx, srv, dom, qt)
+			cancel()
 			if err == nil && len(ips) > 0 {
 				allIPs = append(allIPs, ips...)
 				if minTTL == 0 || ttl < minTTL {
 					minTTL = ttl
 				}
-				// Fast path: if first preferred family succeeded, no need to wait on second family.
 				if (strategy == "prefer_ipv4" && qt == dnsmessage.TypeA) ||
 					(strategy == "prefer_ipv6" && qt == dnsmessage.TypeAAAA) ||
 					strategy == "ipv4_only" {
-					return orderIPs(allIPs, strategy), minTTL, nil
+					return orderIPs(allIPs, strategy), minTTL, false, nil
 				}
 				break
+			}
+			if errors.Is(err, errAuthoritativeEmpty) {
+				qtGotAuthEmpty = true
+				sawAuthAnswer = true
+				lastErr = err
+				break // authoritative NXDOMAIN/NODATA from healthy resolver; no need to hammer backup for same qtype
 			}
 			if err != nil {
 				lastErr = err
 			}
 		}
+		if !qtGotAuthEmpty {
+			allAuthEmpty = false
+		}
 	}
 	if len(allIPs) > 0 {
-		return orderIPs(allIPs, strategy), minTTL, nil
+		return orderIPs(allIPs, strategy), minTTL, false, nil
 	}
-	return nil, 0, lastErr
+	return nil, 0, sawAuthAnswer && allAuthEmpty, lastErr
 }
 
-// exchangeDNSUDP sends a pure-Go RFC 1035 DNS UDP query and extracts answers + real upstream TTL.
-func exchangeDNSUDP(ctx context.Context, server, dom string, qtype dnsmessage.Type) ([]net.IP, time.Duration, error) {
+// exchangeDNS sends an RFC 1035/6891 EDNS0(1232B) UDP query with strict RFC 5452 validation
+// and automatic TC-to-TCP fallback when a response is truncated (P1-10).
+func exchangeDNS(ctx context.Context, server, dom string, qtype dnsmessage.Type) ([]net.IP, time.Duration, error) {
 	var idBytes [2]byte
 	_, _ = rand.Read(idBytes[:])
 	reqID := binary.BigEndian.Uint16(idBytes[:])
 
-	name, err := dnsmessage.NewName(strings.TrimSuffix(dom, ".") + ".")
+	canonName := strings.ToLower(strings.TrimSuffix(dom, ".")) + "."
+	name, err := dnsmessage.NewName(canonName)
 	if err != nil {
 		return nil, 0, err
 	}
+	var optHdr dnsmessage.ResourceHeader
+	_ = optHdr.SetEDNS0(edns0UDPSize, dnsmessage.RCodeSuccess, false)
 	msg := dnsmessage.Message{
 		Header: dnsmessage.Header{
 			ID:               reqID,
 			RecursionDesired: true,
 		},
-		Questions: []dnsmessage.Question{
-			{
-				Name:  name,
-				Type:  qtype,
-				Class: dnsmessage.ClassINET,
-			},
-		},
+		Questions: []dnsmessage.Question{{
+			Name:  name,
+			Type:  qtype,
+			Class: dnsmessage.ClassINET,
+		}},
+		Additionals: []dnsmessage.Resource{{
+			Header: optHdr,
+			Body:   &dnsmessage.OPTResource{},
+		}},
 	}
 	wire, err := msg.Pack()
 	if err != nil {
 		return nil, 0, err
 	}
 
+	rawResp, truncated, err := sendDNSUDP(ctx, server, wire)
+	if err != nil {
+		return nil, 0, err
+	}
+	if truncated {
+		rawResp, err = sendDNSTCP(ctx, server, wire)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return parseAndValidateDNSResponse(rawResp, reqID, canonName, qtype)
+}
+
+func sendDNSUDP(ctx context.Context, server string, wire []byte) ([]byte, bool, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "udp", server)
 	if err != nil {
-		return nil, 0, err
+		return nil, false, err
 	}
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
 	if _, err := conn.Write(wire); err != nil {
-		return nil, 0, err
+		return nil, false, err
 	}
-
 	respBuf := make([]byte, 4096)
 	n, err := conn.Read(respBuf)
 	if err != nil {
-		return nil, 0, err
+		return nil, false, err
 	}
-
 	var p dnsmessage.Parser
 	hdr, err := p.Start(respBuf[:n])
 	if err != nil {
+		return nil, false, err
+	}
+	return respBuf[:n], hdr.Truncated, nil
+}
+
+func sendDNSTCP(ctx context.Context, server string, wire []byte) ([]byte, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	frame := make([]byte, 2+len(wire))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(wire)))
+	copy(frame[2:], wire)
+	if _, err := conn.Write(frame); err != nil {
+		return nil, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	rLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if rLen < 12 || rLen > 65535 {
+		return nil, errors.New("invalid dns tcp response length")
+	}
+	resp := make([]byte, rLen)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// parseAndValidateDNSResponse enforces RFC 5452 response/question/owner-name/CNAME validation (P1-10).
+func parseAndValidateDNSResponse(resp []byte, reqID uint16, wantName string, qtype dnsmessage.Type) ([]net.IP, time.Duration, error) {
+	var p dnsmessage.Parser
+	hdr, err := p.Start(resp)
+	if err != nil {
 		return nil, 0, err
+	}
+	if !hdr.Response {
+		return nil, 0, errors.New("dns packet is not a response")
 	}
 	if hdr.ID != reqID {
 		return nil, 0, errors.New("dns response id mismatch")
 	}
+
+	// Verify Question section matches our query (if present; tolerate empty only on error RCodes).
+	qs, err := p.AllQuestions()
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(qs) > 0 {
+		q := qs[0]
+		if !strings.EqualFold(q.Name.String(), wantName) || q.Type != qtype || q.Class != dnsmessage.ClassINET {
+			return nil, 0, errors.New("dns response question mismatch")
+		}
+	}
+
+	if hdr.RCode == dnsmessage.RCodeNameError {
+		return nil, 0, errAuthoritativeEmpty
+	}
 	if hdr.RCode != dnsmessage.RCodeSuccess {
 		return nil, 0, fmt.Errorf("dns rcode %v", hdr.RCode)
 	}
-	if err := p.SkipAllQuestions(); err != nil {
-		return nil, 0, err
-	}
+
+	// Track valid owner names starting with queried name and following CNAME chain (RFC 5452 bailiwick check).
+	validOwners := map[string]struct{}{strings.ToLower(wantName): {}}
 
 	var (
 		ips    []net.IP
@@ -409,9 +594,32 @@ func exchangeDNSUDP(ctx context.Context, server, dom string, qtype dnsmessage.Ty
 		if err != nil {
 			return nil, 0, err
 		}
+		owner := strings.ToLower(rh.Name.String())
+		_, ownerOK := validOwners[owner]
 		ttl := time.Duration(rh.TTL) * time.Second
+
+		if rh.Class != dnsmessage.ClassINET || !ownerOK {
+			if err := p.SkipAnswer(); err != nil {
+				return nil, 0, err
+			}
+			continue
+		}
+
 		switch rh.Type {
+		case dnsmessage.TypeCNAME:
+			cn, err := p.CNAMEResource()
+			if err != nil {
+				return nil, 0, err
+			}
+			validOwners[strings.ToLower(cn.CNAME.String())] = struct{}{}
+			if minTTL == 0 || ttl < minTTL {
+				minTTL = ttl
+			}
 		case dnsmessage.TypeA:
+			if qtype != dnsmessage.TypeA {
+				_ = p.SkipAnswer()
+				continue
+			}
 			a, err := p.AResource()
 			if err != nil {
 				return nil, 0, err
@@ -423,6 +631,10 @@ func exchangeDNSUDP(ctx context.Context, server, dom string, qtype dnsmessage.Ty
 				minTTL = ttl
 			}
 		case dnsmessage.TypeAAAA:
+			if qtype != dnsmessage.TypeAAAA {
+				_ = p.SkipAnswer()
+				continue
+			}
 			aaaa, err := p.AAAAResource()
 			if err != nil {
 				return nil, 0, err
@@ -438,6 +650,9 @@ func exchangeDNSUDP(ctx context.Context, server, dom string, qtype dnsmessage.Ty
 				return nil, 0, err
 			}
 		}
+	}
+	if len(ips) == 0 {
+		return nil, 0, errAuthoritativeEmpty // authoritative NODATA
 	}
 	return ips, minTTL, nil
 }

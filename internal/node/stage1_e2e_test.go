@@ -505,13 +505,15 @@ func ssTCPTest(t *testing.T, srvAddr string, ipsk, upsk []byte, dst *net.TCPAddr
 
 	salt := make([]byte, 16)
 	_, _ = rand.Read(salt)
-	ipskBlk, _ := aes.NewCipher(ipsk)
+	// SIP023 TCP EIH: identity_subkey = blake3.DeriveKey("shadowsocks 2022 identity subkey", iPSK || clientSalt)
+	// EIH = AES_ECB_Encrypt(identity_subkey, blake3(uPSK)[:16])  (NO XOR with salt!)
+	idMat := append(append([]byte(nil), ipsk...), salt...)
+	idSubkey := make([]byte, len(ipsk))
+	blake3.DeriveKey(idSubkey, "shadowsocks 2022 identity subkey", idMat)
+	idBlk, _ := aes.NewCipher(idSubkey)
 	uHash := blake3.Sum256(upsk)
-	var eihPlain, eih [16]byte
-	for i := 0; i < 16; i++ {
-		eihPlain[i] = uHash[i] ^ salt[i]
-	}
-	ipskBlk.Encrypt(eih[:], eihPlain[:])
+	var eih [16]byte
+	idBlk.Encrypt(eih[:], uHash[:16])
 
 	mat := append(append([]byte(nil), upsk...), salt...)
 	subkey := make([]byte, 16)

@@ -10,12 +10,14 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xiaov2b-node/internal/audit"
@@ -26,11 +28,11 @@ import (
 
 // Pure-Go Multi-User AnyTLS v2 Server — ZERO sing-anytls dependency!
 // Implements official anytls-go/docs/protocol.md:
-//   - sha256(uuid) O(1) multi-user auth + padding0 discard + optional decoy fallback
+//   - sha256(uuid) O(1) multi-user auth + padding0 discard + zero-cliff decoy fallback
 //   - v1 & v2 negotiation (cmdSettings, cmdServerSettings, cmdUpdatePaddingScheme, cmdSYNACK, heartbeat)
-//   - Single-TLS session multiplexing (cmdSYN / cmdPSH / cmdFIN / cmdWaste)
-//   - TCP proxy + UDP-over-TCP v2 (sp.v2.udp-over-tcp.arpa)
-//   - Instant per-user session eviction on UpdateUsers()
+//   - Single-TLS session multiplexing (cmdSYN / cmdPSH / cmdFIN / cmdWaste) with coalesced frames & bounded async stream queues
+//   - TCP proxy + spec-compliant UDP-over-TCP v2 (sp.v2.udp-over-tcp.arpa, ATYP 0x00/0x01/0x02)
+//   - Instant per-user session eviction & per-stream Limiter quota enforcement
 
 const (
 	cmdWaste               uint8 = 0
@@ -45,7 +47,15 @@ const (
 	cmdHeartResponse       uint8 = 9
 	cmdServerSettings      uint8 = 10
 
-	uotV2MagicHost = "sp.v2.udp-over-tcp.arpa"
+	uotV2MagicHost       = "sp.v2.udp-over-tcp.arpa"
+	maxStreamsPerSession = 256
+	streamQueueCap       = 32
+	frameWriteTimeout    = 30 * time.Second
+
+	// UoT v2 Socksaddr ATYP values (distinct from RFC 1928!)
+	uotAtypIPv4   byte = 0x00
+	uotAtypIPv6   byte = 0x01
+	uotAtypDomain byte = 0x02
 )
 
 const defaultPaddingScheme = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000"
@@ -53,6 +63,7 @@ const defaultPaddingScheme = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c
 // Server implements a pure-Go multi-user AnyTLS v2 server.
 type Server struct {
 	deps          protocol.Deps
+	tlsCfg        *tls.Config
 	paddingScheme string
 	paddingMD5    string
 
@@ -140,10 +151,10 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 		cancel()
 		return fmt.Errorf("anytls listen %s: %w", bindAddr, err)
 	}
-	tlsLn := tls.NewListener(rawLn, tlsCfg)
 
 	s.mu.Lock()
-	s.ln = tlsLn
+	s.tlsCfg = tlsCfg
+	s.ln = rawLn
 	s.cancel = cancel
 	hostDisp := listenIP
 	if hostDisp == "" {
@@ -153,7 +164,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	s.mu.Unlock()
 
 	s.wg.Add(1)
-	go s.acceptLoop(ctx, tlsLn)
+	go s.acceptLoop(ctx, rawLn)
 	return nil
 }
 
@@ -183,69 +194,260 @@ func (s *Server) Close() error {
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer s.wg.Done()
 	for {
-		c, err := ln.Accept()
+		c, err := protocol.AcceptWithBackoff(ctx, ln, s.deps.Logger, "anytls")
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			continue
+			return
 		}
 		go s.handleSession(ctx, c)
 	}
 }
 
-func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+// looksLikeHTTPOrH2 detects common HTTP/1.x or HTTP/2 client prefaces in the first 4+ bytes
+// so unauthorized short probes (e.g. "GET / HTTP/1.1\r\n\r\n" or "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+// fall back in <1ms instead of waiting 10s for 34 AnyTLS auth bytes!
+func looksLikeHTTPOrH2(b []byte) bool {
+	prefixes := [][]byte{
+		[]byte("GET "),
+		[]byte("POST"),
+		[]byte("HEAD"),
+		[]byte("PUT "),
+		[]byte("DELE"),
+		[]byte("OPTI"),
+		[]byte("PATC"),
+		[]byte("CONN"),
+		[]byte("TRAC"),
+		[]byte("PRI "),
+	}
+	for _, p := range prefixes {
+		if len(b) >= len(p) && bytes.Equal(b[:len(p)], p) {
+			return true
+		}
+	}
+	return false
+}
+
+// anytlsStream is a bounded, deadline-aware async stream queue replacing synchronous io.Pipe()
+// so one slow/stalled substream can NEVER deadlock the entire multiplexed TLS session.
+type anytlsStream struct {
+	ch           chan []byte
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	pending      []byte
+	readDeadline atomic.Int64 // unix nanos; 0 = no deadline
+	deadlineWake chan struct{}
+}
+
+func newAnytlsStream() *anytlsStream {
+	return &anytlsStream{
+		ch:           make(chan []byte, streamQueueCap),
+		closedCh:     make(chan struct{}),
+		deadlineWake: make(chan struct{}, 1),
+	}
+}
+
+func (st *anytlsStream) Push(data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	select {
+	case <-st.closedCh:
+		return false
+	default:
+	}
+	select {
+	case st.ch <- data:
+		return true
+	case <-st.closedCh:
+		return false
+	default:
+		// Bounded queue full: consumer stalled -> tear down this substream without freezing sibling streams!
+		_ = st.Close()
+		return false
+	}
+}
+
+func (st *anytlsStream) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		st.readDeadline.Store(0)
+	} else {
+		st.readDeadline.Store(t.UnixNano())
+	}
+	select {
+	case st.deadlineWake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (st *anytlsStream) Read(p []byte) (int, error) {
+	if len(st.pending) > 0 {
+		n := copy(p, st.pending)
+		st.pending = st.pending[n:]
+		return n, nil
+	}
+	for {
+		// Drain buffered data before returning EOF so FIN after PSH delivers all queued bytes!
+		select {
+		case chunk := <-st.ch:
+			n := copy(p, chunk)
+			if n < len(chunk) {
+				st.pending = chunk[n:]
+			}
+			return n, nil
+		default:
+		}
+
+		dl := st.readDeadline.Load()
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if dl > 0 {
+			rem := time.Until(time.Unix(0, dl))
+			if rem <= 0 {
+				return 0, timeoutError{}
+			}
+			timer = time.NewTimer(rem)
+			timerCh = timer.C
+		}
+
+		select {
+		case chunk := <-st.ch:
+			if timer != nil {
+				timer.Stop()
+			}
+			n := copy(p, chunk)
+			if n < len(chunk) {
+				st.pending = chunk[n:]
+			}
+			return n, nil
+		case <-st.closedCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			// Final drain check before EOF
+			select {
+			case chunk := <-st.ch:
+				n := copy(p, chunk)
+				if n < len(chunk) {
+					st.pending = chunk[n:]
+				}
+				return n, nil
+			default:
+				return 0, io.EOF
+			}
+		case <-timerCh:
+			return 0, timeoutError{}
+		case <-st.deadlineWake:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+	}
+}
+
+func (st *anytlsStream) Close() error {
+	st.closeOnce.Do(func() {
+		close(st.closedCh)
+	})
+	return nil
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func (s *Server) handleSession(ctx context.Context, raw net.Conn) {
+	defer protocol.RecoverConn(s.deps.Logger, "anytls")
+	defer raw.Close()
+
+	releasePreAuth, ok := protocol.AcquirePreAuth(ctx, s.deps.PreAuthSem)
+	if !ok {
+		return
+	}
+	defer releasePreAuth()
+
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 
 	hsTimeout := s.deps.HandshakeTimeout
 	if hsTimeout <= 0 {
 		hsTimeout = 10 * time.Second
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(hsTimeout))
 
-	br := bufio.NewReaderSize(conn, 8192)
-	// Peek first 34 bytes (32B sha256 + 2B padding0 len) so unauthorized probes can fall back cleanly.
-	peek, err := br.Peek(34)
+	_ = raw.SetDeadline(time.Now().Add(hsTimeout))
+	tlsConn := tls.Server(raw, s.tlsCfg)
+	hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
+	err := tlsConn.HandshakeContext(hsCtx)
+	cancelHS()
 	if err != nil {
-		if br.Buffered() > 0 && s.deps.NodeConfig.FallbackAddr != "" {
-			s.serveFallback(ctx, conn, br)
-		}
 		return
+	}
+	defer tlsConn.Close()
+
+	// Single-Read fast HTTP/H2 fallback: eliminates 10s Peek(34) cliff & bufio.Reader timeout poisoning!
+	_ = tlsConn.SetDeadline(time.Now().Add(hsTimeout))
+	var initBuf [4096]byte
+	total := 0
+	for total < 34 {
+		n, rerr := tlsConn.Read(initBuf[total:])
+		if n > 0 {
+			total += n
+			if total >= 4 && looksLikeHTTPOrH2(initBuf[:total]) {
+				s.serveFallback(ctx, tlsConn, initBuf[:total])
+				return
+			}
+		}
+		if rerr != nil {
+			if total > 0 && s.deps.NodeConfig.FallbackAddr != "" {
+				s.serveFallback(ctx, tlsConn, initBuf[:total])
+			}
+			return
+		}
 	}
 
 	var authHash [32]byte
-	copy(authHash[:], peek[:32])
+	copy(authHash[:], initBuf[:32])
 	s.mu.RLock()
 	userUUID, ok := s.users[authHash]
 	s.mu.RUnlock()
 	if !ok {
-		s.serveFallback(ctx, conn, br)
+		s.serveFallback(ctx, tlsConn, initBuf[:total])
 		return
 	}
 
-	_, _ = br.Discard(34)
-	pad0Len := int(binary.BigEndian.Uint16(peek[32:34]))
+	pad0Len := int(binary.BigEndian.Uint16(initBuf[32:34]))
+	var bodyReader io.Reader = tlsConn
+	if total > 34 {
+		bodyReader = io.MultiReader(bytes.NewReader(initBuf[34:total]), tlsConn)
+	}
+	br := bufio.NewReaderSize(bodyReader, 8192)
 	if pad0Len > 0 {
 		if _, err := io.CopyN(io.Discard, br, int64(pad0Len)); err != nil {
 			return
 		}
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	_ = tlsConn.SetDeadline(time.Time{})
 
-	// Register session-level handle so evicting userUUID closes the entire multiplexed TLS session!
-	sessHandle, err := s.deps.Limiter.RegisterConn(userUUID, conn.RemoteAddr().String(), conn)
+	releasePreAuth()
+
+	// Register session-level handle on raw TCP socket so evicting userUUID closes the entire TLS session!
+	sessHandle, err := s.deps.Limiter.RegisterConn(userUUID, raw.RemoteAddr().String(), raw)
 	if err != nil {
 		return
 	}
 	defer sessHandle.Release()
 
+	clientIP := raw.RemoteAddr().String()
 	var writeMu sync.Mutex
 	var streamsMu sync.Mutex
-	streams := make(map[uint32]*io.PipeWriter)
+	streams := make(map[uint32]*anytlsStream)
 	defer func() {
 		streamsMu.Lock()
-		for _, pw := range streams {
-			_ = pw.Close()
+		for sid, st := range streams {
+			_ = st.Close()
+			delete(streams, sid)
 		}
 		streamsMu.Unlock()
 	}()
@@ -256,7 +458,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 
 	for {
 		if idleTimeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
+			_ = tlsConn.SetReadDeadline(time.Now().Add(idleTimeout))
 		}
 		cmd, sid, data, err := readFrame(br)
 		if err != nil {
@@ -267,7 +469,7 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 			continue
 
 		case cmdHeartRequest:
-			if err := writeFrame(conn, &writeMu, cmdHeartResponse, 0, nil); err != nil {
+			if err := writeFrame(tlsConn, &writeMu, cmdHeartResponse, 0, nil); err != nil {
 				return
 			}
 
@@ -278,48 +480,83 @@ func (s *Server) handleSession(ctx context.Context, conn net.Conn) {
 				clientVer = v
 			}
 			if clientVer >= 2 {
-				if err := writeFrame(conn, &writeMu, cmdServerSettings, 0, []byte("v=2")); err != nil {
+				if err := writeFrame(tlsConn, &writeMu, cmdServerSettings, 0, []byte("v=2")); err != nil {
 					return
 				}
 			}
 			if kv["padding-md5"] != s.paddingMD5 {
-				if err := writeFrame(conn, &writeMu, cmdUpdatePaddingScheme, 0, []byte(s.paddingScheme)); err != nil {
+				if err := writeFrame(tlsConn, &writeMu, cmdUpdatePaddingScheme, 0, []byte(s.paddingScheme)); err != nil {
 					return
 				}
 			}
 
 		case cmdSYN:
 			if !gotSettings {
-				_ = writeFrame(conn, &writeMu, cmdAlert, 0, []byte("cmdSYN received before cmdSettings"))
+				_ = writeFrame(tlsConn, &writeMu, cmdAlert, 0, []byte("protocol error"))
 				return
 			}
-			pr, pw := io.Pipe()
+			st := newAnytlsStream()
 			streamsMu.Lock()
-			streams[sid] = pw
+			if _, dup := streams[sid]; dup {
+				streamsMu.Unlock()
+				// Reject duplicate sid cleanly without overwriting or leaking existing stream!
+				if clientVer >= 2 {
+					_ = writeFrame(tlsConn, &writeMu, cmdSYNACK, sid, []byte("duplicate stream"))
+				}
+				continue
+			}
+			if len(streams) >= maxStreamsPerSession {
+				streamsMu.Unlock()
+				if clientVer >= 2 {
+					_ = writeFrame(tlsConn, &writeMu, cmdSYNACK, sid, []byte("stream limit exceeded"))
+				}
+				_ = writeFrame(tlsConn, &writeMu, cmdFIN, sid, nil)
+				continue
+			}
+			streams[sid] = st
 			streamsMu.Unlock()
 
-			go s.handleStream(ctx, conn, &writeMu, sid, pr, pw, &streamsMu, streams, sessHandle, clientVer)
+			// Enforce process-wide & per-user max_conns quota on EVERY multiplexed substream!
+			streamHandle, lErr := s.deps.Limiter.RegisterConn(userUUID, clientIP, st)
+			if lErr != nil {
+				streamsMu.Lock()
+				if cur, ok := streams[sid]; ok && cur == st {
+					delete(streams, sid)
+				}
+				streamsMu.Unlock()
+				_ = st.Close()
+				if clientVer >= 2 {
+					_ = writeFrame(tlsConn, &writeMu, cmdSYNACK, sid, []byte("connection limit exceeded"))
+				}
+				_ = writeFrame(tlsConn, &writeMu, cmdFIN, sid, nil)
+				continue
+			}
+
+			go s.handleStream(ctx, tlsConn, &writeMu, sid, st, &streamsMu, streams, streamHandle, clientVer)
 
 		case cmdPSH:
 			streamsMu.Lock()
-			pw := streams[sid]
+			st := streams[sid]
 			streamsMu.Unlock()
-			if pw != nil && len(data) > 0 {
-				if _, wErr := pw.Write(data); wErr != nil {
+			if st != nil && len(data) > 0 {
+				if !st.Push(data) {
 					streamsMu.Lock()
-					delete(streams, sid)
+					if cur, ok := streams[sid]; ok && cur == st {
+						delete(streams, sid)
+					}
 					streamsMu.Unlock()
-					_ = pw.Close()
 				}
 			}
 
 		case cmdFIN:
 			streamsMu.Lock()
-			pw := streams[sid]
-			delete(streams, sid)
+			st := streams[sid]
+			if st != nil {
+				delete(streams, sid)
+			}
 			streamsMu.Unlock()
-			if pw != nil {
-				_ = pw.Close()
+			if st != nil {
+				_ = st.Close()
 			}
 		}
 	}
@@ -330,26 +567,34 @@ func (s *Server) handleStream(
 	sessConn net.Conn,
 	writeMu *sync.Mutex,
 	sid uint32,
-	pr *io.PipeReader,
-	pw *io.PipeWriter,
+	st *anytlsStream,
 	streamsMu *sync.Mutex,
-	streams map[uint32]*io.PipeWriter,
+	streams map[uint32]*anytlsStream,
 	handle *limiter.UserHandle,
 	clientVer int,
 ) {
-	defer pr.Close()
+	defer protocol.RecoverConn(s.deps.Logger, "anytls-stream")
+	defer handle.Release()
 	defer func() {
 		streamsMu.Lock()
-		delete(streams, sid)
+		if cur, ok := streams[sid]; ok && cur == st {
+			delete(streams, sid)
+		}
 		streamsMu.Unlock()
-		_ = pw.Close()
+		_ = st.Close()
 		_ = writeFrame(sessConn, writeMu, cmdFIN, sid, nil)
 	}()
 
-	dstAddr, err := protocol.ReadSocks5AddrAllowZeroPort(pr)
+	hsTimeout := s.deps.HandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = st.SetReadDeadline(time.Now().Add(hsTimeout))
+	dstAddr, err := protocol.ReadSocks5AddrAllowZeroPort(st)
+	_ = st.SetReadDeadline(time.Time{})
 	if err != nil {
 		if clientVer >= 2 {
-			_ = writeFrame(sessConn, writeMu, cmdSYNACK, sid, []byte(err.Error()))
+			_ = writeFrame(sessConn, writeMu, cmdSYNACK, sid, []byte("invalid request"))
 		}
 		return
 	}
@@ -358,7 +603,7 @@ func (s *Server) handleStream(
 	if strings.EqualFold(dstAddr.Host, uotV2MagicHost) {
 		if err := handle.AcquireUDPSession(); err != nil {
 			if clientVer >= 2 {
-				_ = writeFrame(sessConn, writeMu, cmdSYNACK, sid, []byte(err.Error()))
+				_ = writeFrame(sessConn, writeMu, cmdSYNACK, sid, []byte("limit exceeded"))
 			}
 			return
 		}
@@ -368,7 +613,7 @@ func (s *Server) handleStream(
 				return
 			}
 		}
-		s.handleUoTV2(ctx, sessConn, writeMu, sid, pr, handle)
+		s.handleUoTV2(ctx, sessConn, writeMu, sid, st, handle)
 		return
 	}
 
@@ -382,7 +627,7 @@ func (s *Server) handleStream(
 	targetConn, err := s.deps.Dialer.DialTCP(ctx, dstAddr.Host, dstAddr.Port)
 	if err != nil {
 		if clientVer >= 2 {
-			_ = writeFrame(sessConn, writeMu, cmdSYNACK, sid, []byte(err.Error()))
+			_ = writeFrame(sessConn, writeMu, cmdSYNACK, sid, []byte("connection failed"))
 		}
 		return
 	}
@@ -394,36 +639,50 @@ func (s *Server) handleStream(
 		}
 	}
 
+	idle := s.deps.TCPIdleTimeout
+	writeTimeout := idle
+	if writeTimeout <= 0 {
+		writeTimeout = 60 * time.Second
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Client stream -> Target TCP
+	// Client stream -> Target TCP (with multi-chunk reassembly first-payload sniffing)
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
-		first := true
+		sniffDone := !(s.deps.Dialer.BlockBT || s.deps.Dialer.Sniff)
+		var sniffAcc []byte
 		for {
-			n, rErr := pr.Read(buf)
+			if idle > 0 {
+				_ = st.SetReadDeadline(time.Now().Add(idle))
+			}
+			n, rErr := st.Read(buf)
 			if n > 0 {
-				if first {
-					if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(buf[:n]) {
+				if !sniffDone {
+					rem := audit.MaxSniffBytes - len(sniffAcc)
+					if rem > 0 {
+						if n > rem {
+							sniffAcc = append(sniffAcc, buf[:rem]...)
+						} else {
+							sniffAcc = append(sniffAcc, buf[:n]...)
+						}
+					}
+					if err := s.deps.Dialer.InspectFirstPayload(sniffAcc); err != nil {
 						_ = targetConn.Close()
 						return
 					}
-					if s.deps.Dialer.Sniff {
-						if sniffed, _ := audit.SniffHost(buf[:n]); sniffed != "" {
-							if s.deps.Dialer.CheckDomain(sniffed) != nil {
-								_ = targetConn.Close()
-								return
-							}
-						}
+					if len(sniffAcc) >= audit.MaxSniffBytes || !audit.NeedsMoreSniffBytes(sniffAcc) {
+						sniffDone = true
+						sniffAcc = nil
 					}
-					first = false
 				}
 				if wErr := handle.RecordUpload(ctx, n); wErr != nil {
 					_ = targetConn.Close()
 					return
 				}
+				_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 				if _, wErr := targetConn.Write(buf[:n]); wErr != nil {
 					return
 				}
@@ -442,8 +701,8 @@ func (s *Server) handleStream(
 		defer wg.Done()
 		buf := make([]byte, 16*1024)
 		for {
-			if s.deps.TCPIdleTimeout > 0 {
-				_ = targetConn.SetReadDeadline(time.Now().Add(s.deps.TCPIdleTimeout))
+			if idle > 0 {
+				_ = targetConn.SetReadDeadline(time.Now().Add(idle))
 			}
 			n, rErr := targetConn.Read(buf)
 			if n > 0 {
@@ -463,41 +722,119 @@ func (s *Server) handleStream(
 	wg.Wait()
 }
 
-// handleUoTV2 implements UDP-over-TCP v2 framing:
-// Header: isConnect(1B) + Socks5Addr; if isConnect==1, packets are [len:2][payload],
-// else each packet is [Socks5Addr][len:2][payload].
+// ReadUoTV2Addr parses sing-box/mihomo UoT v2 Socksaddr:
+// ATYP: 0x00 = IPv4 (4B), 0x01 = IPv6 (16B), 0x02 = Domain (1B len + bytes), followed by uint16 BE port.
+func ReadUoTV2Addr(r io.Reader) (protocol.Addr, error) {
+	var atyp [1]byte
+	if _, err := io.ReadFull(r, atyp[:]); err != nil {
+		return protocol.Addr{}, err
+	}
+	var addr protocol.Addr
+	switch atyp[0] {
+	case uotAtypIPv4:
+		var ip [4]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return protocol.Addr{}, err
+		}
+		addr.IP = net.IP(ip[:])
+		addr.Host = addr.IP.String()
+	case uotAtypIPv6:
+		var ip [16]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return protocol.Addr{}, err
+		}
+		addr.IP = net.IP(ip[:])
+		addr.Host = addr.IP.String()
+	case uotAtypDomain:
+		var l [1]byte
+		if _, err := io.ReadFull(r, l[:]); err != nil {
+			return protocol.Addr{}, err
+		}
+		dom := make([]byte, l[0])
+		if _, err := io.ReadFull(r, dom); err != nil {
+			return protocol.Addr{}, err
+		}
+		addr.Host = string(dom)
+	default:
+		return protocol.Addr{}, fmt.Errorf("unsupported uot v2 atyp 0x%02x", atyp[0])
+	}
+	var portBuf [2]byte
+	if _, err := io.ReadFull(r, portBuf[:]); err != nil {
+		return protocol.Addr{}, err
+	}
+	addr.Port = int(binary.BigEndian.Uint16(portBuf[:]))
+	return addr, nil
+}
+
+// EncodeUoTV2Addr encodes a *net.UDPAddr into UoT v2 wire format (0x00=IPv4, 0x01=IPv6).
+func EncodeUoTV2Addr(ua *net.UDPAddr) []byte {
+	if ip4 := ua.IP.To4(); ip4 != nil {
+		out := make([]byte, 7)
+		out[0] = uotAtypIPv4
+		copy(out[1:5], ip4)
+		binary.BigEndian.PutUint16(out[5:7], uint16(ua.Port))
+		return out
+	}
+	ip6 := ua.IP.To16()
+	out := make([]byte, 19)
+	out[0] = uotAtypIPv6
+	copy(out[1:17], ip6)
+	binary.BigEndian.PutUint16(out[17:19], uint16(ua.Port))
+	return out
+}
+
+// handleUoTV2 implements spec-compliant UDP-over-TCP v2 framing:
+// Stream Header: [isConnect: 1B] [Initial Destination: UoTV2Addr] (ALWAYS present even when isConnect==0!).
+//   - isConnect == 1: packets are [len:2B BE][payload] bound to Initial Destination (connected UDP socket).
+//   - isConnect == 0: packets are [UoTV2Addr][len:2B BE][payload] over an unconnected UDP socket.
 func (s *Server) handleUoTV2(
 	ctx context.Context,
 	sessConn net.Conn,
 	writeMu *sync.Mutex,
 	sid uint32,
-	pr *io.PipeReader,
+	st *anytlsStream,
 	handle *limiter.UserHandle,
 ) {
-	var isConnByte [1]byte
-	if _, err := io.ReadFull(pr, isConnByte[:]); err != nil {
-		return
-	}
-	isConnect := isConnByte[0] != 0
-	var fixedDst protocol.Addr
-	if isConnect {
-		a, err := protocol.ReadSocks5Addr(pr)
-		if err != nil {
-			return
-		}
-		fixedDst = a
-	}
-
-	udpConn, err := net.ListenUDP("udp", nil)
-	if err != nil {
-		return
-	}
-	defer udpConn.Close()
-
 	idle := s.deps.UDPIdleTimeout
 	if idle <= 0 {
 		idle = 2 * time.Minute
 	}
+	hsTimeout := s.deps.HandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+
+	_ = st.SetReadDeadline(time.Now().Add(hsTimeout))
+	var isConnByte [1]byte
+	if _, err := io.ReadFull(st, isConnByte[:]); err != nil {
+		return
+	}
+	isConnect := isConnByte[0] != 0
+	// Per UoT v2 spec, the initial Destination MUST ALWAYS be read regardless of isConnect!
+	initialDst, err := ReadUoTV2Addr(st)
+	_ = st.SetReadDeadline(time.Time{})
+	if err != nil {
+		return
+	}
+
+	var udpConn *net.UDPConn
+	if isConnect {
+		if initialDst.Port <= 0 || initialDst.Port > 65535 {
+			return
+		}
+		dstIP, rErr := s.deps.Dialer.ResolveAndCheckIP(ctx, initialDst.Host)
+		if rErr != nil {
+			return
+		}
+		// Connected UDP socket enforces remote source IP/port matching natively in kernel!
+		udpConn, err = net.DialUDP("udp", nil, &net.UDPAddr{IP: dstIP, Port: initialDst.Port})
+	} else {
+		udpConn, err = net.ListenUDP("udp", nil)
+	}
+	if err != nil {
+		return
+	}
+	defer udpConn.Close()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -507,58 +844,81 @@ func (s *Server) handleUoTV2(
 		defer wg.Done()
 		defer udpConn.Close()
 		for {
-			dst := fixedDst
+			_ = st.SetReadDeadline(time.Now().Add(idle))
+			var dst protocol.Addr
 			if !isConnect {
-				a, err := protocol.ReadSocks5Addr(pr)
+				a, err := ReadUoTV2Addr(st)
 				if err != nil {
 					return
 				}
 				dst = a
 			}
 			var lenBuf [2]byte
-			if _, err := io.ReadFull(pr, lenBuf[:]); err != nil {
+			if _, err := io.ReadFull(st, lenBuf[:]); err != nil {
 				return
 			}
 			pLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+			if pLen == 0 {
+				continue
+			}
 			payload := make([]byte, pLen)
-			if _, err := io.ReadFull(pr, payload); err != nil {
+			if _, err := io.ReadFull(st, payload); err != nil {
 				return
 			}
 			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
 				continue
 			}
-			ip, err := s.deps.Dialer.ResolveAndCheckIP(ctx, dst.Host)
-			if err != nil {
-				continue
-			}
 			if err := handle.RecordUpload(ctx, pLen); err != nil {
 				return
 			}
-			_, _ = udpConn.WriteToUDP(payload, &net.UDPAddr{IP: ip, Port: dst.Port})
+			_ = udpConn.SetWriteDeadline(time.Now().Add(idle))
+			if isConnect {
+				_, _ = udpConn.Write(payload)
+			} else {
+				if dst.Port <= 0 || dst.Port > 65535 {
+					continue
+				}
+				ip, rErr := s.deps.Dialer.ResolveAndCheckIP(ctx, dst.Host)
+				if rErr != nil {
+					continue
+				}
+				_, _ = udpConn.WriteToUDP(payload, &net.UDPAddr{IP: ip, Port: dst.Port})
+			}
 		}
 	}()
 
 	// Target UDP -> Client
 	go func() {
 		defer wg.Done()
+		defer st.Close()
 		buf := make([]byte, 65536)
 		for {
 			_ = udpConn.SetReadDeadline(time.Now().Add(idle))
-			n, fromAddr, err := udpConn.ReadFromUDP(buf)
+			var n int
+			var fromAddr *net.UDPAddr
+			var err error
+			if isConnect {
+				n, err = udpConn.Read(buf)
+			} else {
+				n, fromAddr, err = udpConn.ReadFromUDP(buf)
+			}
 			if err != nil {
 				return
+			}
+			if n > 65535 {
+				continue
 			}
 			if err := handle.RecordDownload(ctx, n); err != nil {
 				return
 			}
 			var frame bytes.Buffer
 			if !isConnect {
-				frame.Write(protocol.EncodeUDPAddr(fromAddr))
+				frame.Write(EncodeUoTV2Addr(fromAddr))
 			}
 			frame.WriteByte(byte(n >> 8))
 			frame.WriteByte(byte(n))
 			frame.Write(buf[:n])
-			// Chunk into <=65535B AnyTLS PSH frames
+			// Chunk into <=32768B AnyTLS PSH frames
 			raw := frame.Bytes()
 			for len(raw) > 0 {
 				chunk := raw
@@ -576,25 +936,28 @@ func (s *Server) handleUoTV2(
 	wg.Wait()
 }
 
-func (s *Server) serveFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader) {
-	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, br)
+func (s *Server) serveFallback(ctx context.Context, clientConn net.Conn, initialBytes []byte) {
+	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, initialBytes)
 }
 
-func writeFrame(w io.Writer, mu *sync.Mutex, cmd uint8, sid uint32, data []byte) error {
-	var hdr [7]byte
-	hdr[0] = cmd
-	binary.BigEndian.PutUint32(hdr[1:5], sid)
-	binary.BigEndian.PutUint16(hdr[5:7], uint16(len(data)))
+// writeFrame coalesces [7B header || payload] into a SINGLE Write call so TLS never emits
+// a fingerprintable standalone 7-byte Application Data record before every payload frame!
+func writeFrame(w net.Conn, mu *sync.Mutex, cmd uint8, sid uint32, data []byte) error {
+	if len(data) > 65535 {
+		return errors.New("anytls frame exceeds uint16 max length")
+	}
+	frame := make([]byte, 7+len(data))
+	frame[0] = cmd
+	binary.BigEndian.PutUint32(frame[1:5], sid)
+	binary.BigEndian.PutUint16(frame[5:7], uint16(len(data)))
+	if len(data) > 0 {
+		copy(frame[7:], data)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(data) > 0 {
-		_, err := w.Write(data)
-		return err
-	}
-	return nil
+	_ = w.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
+	_, err := w.Write(frame)
+	return err
 }
 
 func readFrame(r io.Reader) (uint8, uint32, []byte, error) {

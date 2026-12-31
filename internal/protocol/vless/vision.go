@@ -29,32 +29,38 @@ const (
 	visionCmdEnd      uint8 = 0x01
 	visionCmdDirect   uint8 = 0x02
 
-	visionMaxBlockSize = 8192
-	visionHeaderMaxLen = 21 // 16B UUID + 1B cmd + 2B contentLen + 2B padLen
-	visionMaxContent   = visionMaxBlockSize - visionHeaderMaxLen
-	visionSpliceChunk  = 128 * 1024
+	visionMaxBlockSize        = 8192
+	visionHeaderMaxLen        = 21 // 16B UUID + 1B cmd + 2B contentLen + 2B padLen
+	visionMaxContent          = visionMaxBlockSize - visionHeaderMaxLen
+	visionSpliceChunk         = 128 * 1024
+	visionMaxZeroContentPacks = 16
 )
 
 var (
 	tls13SupportedVerExt = []byte{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04}
 	tlsAppDataPrefix     = []byte{0x17, 0x03, 0x03}
+	bytesReaderType      = reflect.TypeOf(bytes.Reader{})
+	bytesBufferType      = reflect.TypeOf(bytes.Buffer{})
+	bytesBufferPtrType   = reflect.TypeOf((*bytes.Buffer)(nil))
 )
 
 func unwrapRawConn(c net.Conn) net.Conn {
-	switch tc := c.(type) {
-	case *reality.Conn:
-		return tc.NetConn()
-	case *tls.Conn:
-		return tc.NetConn()
-	default:
+	for {
+		if u, ok := c.(interface{ NetConn() net.Conn }); ok {
+			next := u.NetConn()
+			if next == nil || next == c {
+				return c
+			}
+			c = next
+			continue
+		}
 		return c
 	}
 }
 
 // drainTLSConnBuffers safely extracts any buffered unread bytes from *reality.Conn or *tls.Conn
 // across Go <=1.26 (rawInput bytes.Buffer) and Go 1.27+ (rawInput *bytes.Buffer + smallInput *bytes.Buffer).
-// Only touches read-side buffers, so it is safe to call from the sole reader goroutine once it
-// stops calling clientTLS.Read().
+// Strictly validates reflect.Type before any unsafe pointer conversion.
 func drainTLSConnBuffers(c net.Conn) ([]byte, net.Conn) {
 	raw := unwrapRawConn(c)
 	switch c.(type) {
@@ -66,7 +72,7 @@ func drainTLSConnBuffers(c net.Conn) ([]byte, net.Conn) {
 	v := reflect.ValueOf(c).Elem()
 	var out []byte
 
-	if f := v.FieldByName("input"); f.IsValid() && f.CanAddr() {
+	if f := v.FieldByName("input"); f.IsValid() && f.CanAddr() && f.Type() == bytesReaderType {
 		r := (*bytes.Reader)(unsafe.Pointer(f.UnsafeAddr()))
 		if r.Len() > 0 {
 			if b, err := io.ReadAll(r); err == nil {
@@ -79,12 +85,13 @@ func drainTLSConnBuffers(c net.Conn) ([]byte, net.Conn) {
 		if !f.IsValid() || !f.CanAddr() {
 			return
 		}
-		if f.Kind() == reflect.Ptr {
+		switch f.Type() {
+		case bytesBufferPtrType:
 			ptr := *(**bytes.Buffer)(unsafe.Pointer(f.UnsafeAddr()))
 			if ptr != nil && ptr.Len() > 0 {
 				out = append(out, ptr.Next(ptr.Len())...)
 			}
-		} else {
+		case bytesBufferType:
 			buf := (*bytes.Buffer)(unsafe.Pointer(f.UnsafeAddr()))
 			if buf.Len() > 0 {
 				out = append(out, buf.Next(buf.Len())...)
@@ -160,37 +167,100 @@ func (f *tlsFilter) inspect(buf []byte) {
 	}
 }
 
-// tlsRecordEnd mirrors Xray-core's tlsRecordEnd exactly:
-// Walks b as TLS records starting after skip bytes of a previous record of type typ.
-// Returns:
-//   - end: byte offset right after the last COMPLETE 0x17 Application Data record (0 if none, or if b contains a 0x16 Handshake record)
-//   - remaining: remaining bytes of the trailing TLS record (-1 if not TLS records or split inside 5-byte header)
-//   - lastType: record type of the trailing TLS record
-func tlsRecordEnd(b []byte, skip int, typ byte) (end int, remaining int, lastType byte) {
-	i := skip
-	handshake := skip > 0 && typ == 0x16
-	if skip > 0 && typ == 0x17 && i <= len(b) {
-		end = skip
+// tlsRecordTracker tracks inner TLS record boundaries cleanly across arbitrary TCP chunk splits,
+// including chunks split inside the 5-byte TLS record header.
+type tlsRecordTracker struct {
+	skip        int
+	typ         byte
+	hdrCarry    [5]byte
+	hdrCarryLen int
+}
+
+// feed advances the tracker over chunk and returns the offset inside chunk immediately after the
+// last complete 0x17 Application Data record (0 if none, or if chunk contains/finishes a 0x16 Handshake record).
+func (t *tlsRecordTracker) feed(chunk []byte) int {
+	if len(chunk) == 0 {
+		return 0
 	}
-	for i+5 <= len(b) {
-		typ = b[i]
-		if typ < 0x14 || typ > 0x17 || b[i+1] != 0x03 {
-			return 0, -1, 0
+	i := 0
+	end := 0
+	handshake := false
+
+	// First finish any carried 1..4 byte partial TLS record header from the previous chunk.
+	if t.hdrCarryLen > 0 {
+		need := 5 - t.hdrCarryLen
+		if len(chunk) < need {
+			copy(t.hdrCarry[t.hdrCarryLen:], chunk)
+			t.hdrCarryLen += len(chunk)
+			return 0
+		}
+		copy(t.hdrCarry[t.hdrCarryLen:], chunk[:need])
+		t.hdrCarryLen = 0
+		typ := t.hdrCarry[0]
+		if typ < 0x14 || typ > 0x17 || t.hdrCarry[1] != 0x03 {
+			t.skip = 0
+			t.typ = 0
+			return 0
+		}
+		recLen := int(t.hdrCarry[3])<<8 | int(t.hdrCarry[4])
+		t.typ = typ
+		handshake = typ == 0x16
+		next := need + recLen
+		if next <= len(chunk) {
+			if typ == 0x17 {
+				end = next
+			}
+			i = next
+		} else {
+			t.skip = next - len(chunk)
+			return 0
+		}
+	} else if t.skip > 0 {
+		handshake = t.typ == 0x16
+		if t.skip > len(chunk) {
+			t.skip -= len(chunk)
+			return 0
+		}
+		i = t.skip
+		t.skip = 0
+		if t.typ == 0x17 {
+			end = i
+		}
+	}
+
+	for i+5 <= len(chunk) {
+		typ := chunk[i]
+		if typ < 0x14 || typ > 0x17 || chunk[i+1] != 0x03 {
+			t.skip = 0
+			t.typ = 0
+			return 0
 		}
 		handshake = handshake || typ == 0x16
-		next := i + 5 + (int(b[i+3])<<8 | int(b[i+4]))
-		if typ == 0x17 && next <= len(b) {
+		recLen := int(chunk[i+3])<<8 | int(chunk[i+4])
+		next := i + 5 + recLen
+		if next > len(chunk) {
+			t.skip = next - len(chunk)
+			t.typ = typ
+			if handshake {
+				return 0
+			}
+			return end
+		}
+		if typ == 0x17 {
 			end = next
 		}
+		t.typ = typ
 		i = next
 	}
+
+	// Preserve 1..4 trailing bytes of a split 5-byte TLS record header for the next chunk!
+	if i < len(chunk) {
+		t.hdrCarryLen = copy(t.hdrCarry[:], chunk[i:])
+	}
 	if handshake {
-		end = 0
+		return 0
 	}
-	if i < len(b) {
-		return end, -1, 0
-	}
-	return end, i - len(b), typ
+	return end
 }
 
 // reshapeVisionChunks splits data into sub-slices <= visionMaxContent (8171 bytes),
@@ -233,13 +303,17 @@ func visionRelay(
 ) {
 	rawClient := unwrapRawConn(clientTLS)
 	var (
-		anyDirect atomic.Bool // once true, NEVER call clientTLS.Close() or clientTLS.CloseWrite()!
+		c2sDirect atomic.Bool // once either direction is direct, NEVER call clientTLS.Close()!
+		s2cDirect atomic.Bool
 		abortOnce sync.Once
 		wg        sync.WaitGroup
 	)
+	anyDirect := func() bool {
+		return c2sDirect.Load() || s2cDirect.Load()
+	}
 	abortBoth := func() {
 		abortOnce.Do(func() {
-			if anyDirect.Load() {
+			if anyDirect() {
 				// CRITICAL: never send outer TLS close_notify alert into a direct raw stream!
 				_ = rawClient.Close()
 			} else {
@@ -247,6 +321,10 @@ func visionRelay(
 			}
 			_ = targetConn.Close()
 		})
+	}
+	writeTimeout := idleTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 60 * time.Second
 	}
 
 	wg.Add(2)
@@ -256,22 +334,53 @@ func visionRelay(
 		defer wg.Done()
 		firstBlock := true
 		unpadding := true
-		firstApp := true
 		r := clientBufReader
+		plainBuf := make([]byte, 32*1024) // allocated ONCE outside loop
+		zeroContentRun := 0
+
+		// Unified first-payload reassembly buffer for SNI/HTTP Host/BT inspection across
+		// Vision padding, End, Direct, and unpadded fallback transitions.
+		sniffDone := !(dialer.BlockBT || dialer.Sniff)
+		var sniffAcc []byte
+		inspectChunk := func(data []byte) bool {
+			if sniffDone || len(data) == 0 {
+				return true
+			}
+			rem := audit.MaxSniffBytes - len(sniffAcc)
+			if rem > 0 {
+				if len(data) > rem {
+					sniffAcc = append(sniffAcc, data[:rem]...)
+				} else {
+					sniffAcc = append(sniffAcc, data...)
+				}
+			}
+			if err := dialer.InspectFirstPayload(sniffAcc); err != nil {
+				return false
+			}
+			if len(sniffAcc) >= audit.MaxSniffBytes || !audit.NeedsMoreSniffBytes(sniffAcc) {
+				sniffDone = true
+				sniffAcc = nil
+			}
+			return true
+		}
 
 		for {
 			if idleTimeout > 0 {
 				_ = clientTLS.SetReadDeadline(time.Now().Add(idleTimeout))
 			}
 			if !unpadding {
-				buf := make([]byte, 32*1024)
-				n, err := r.Read(buf)
+				n, err := r.Read(plainBuf)
 				if n > 0 {
+					if !inspectChunk(plainBuf[:n]) {
+						abortBoth()
+						return
+					}
 					if err := handle.RecordUpload(ctx, n); err != nil {
 						abortBoth()
 						return
 					}
-					if _, wErr := targetConn.Write(buf[:n]); wErr != nil {
+					_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+					if _, wErr := targetConn.Write(plainBuf[:n]); wErr != nil {
 						abortBoth()
 						return
 					}
@@ -296,7 +405,7 @@ func visionRelay(
 				} else {
 					// Graceful fallback if client sent unpadded raw bytes.
 					unpadding = false
-					if dialer.BlockBT && audit.IsPlaintextBT(peek[:]) {
+					if !inspectChunk(peek[:]) {
 						abortBoth()
 						return
 					}
@@ -304,6 +413,7 @@ func visionRelay(
 						abortBoth()
 						return
 					}
+					_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 					if _, err := targetConn.Write(peek[:]); err != nil {
 						abortBoth()
 						return
@@ -325,8 +435,15 @@ func visionRelay(
 
 			var content []byte
 			if contentLen > 0 {
+				zeroContentRun = 0
 				content = make([]byte, contentLen)
 				if _, err := io.ReadFull(r, content); err != nil {
+					abortBoth()
+					return
+				}
+			} else {
+				zeroContentRun++
+				if zeroContentRun > visionMaxZeroContentPacks {
 					abortBoth()
 					return
 				}
@@ -336,28 +453,25 @@ func visionRelay(
 					abortBoth()
 					return
 				}
-			}
-
-			if len(content) > 0 {
-				if firstApp {
-					if dialer.BlockBT && audit.IsPlaintextBT(content) {
+				// Charge pure-padding blocks against user upload quota/rate limit to prevent free CPU burn.
+				if contentLen == 0 {
+					if err := handle.RecordUpload(ctx, padLen); err != nil {
 						abortBoth()
 						return
 					}
-					if dialer.Sniff {
-						if sniffed, _ := audit.SniffHost(content); sniffed != "" {
-							if dialer.CheckDomain(sniffed) != nil {
-								abortBoth()
-								return
-							}
-						}
-					}
-					firstApp = false
+				}
+			}
+
+			if len(content) > 0 {
+				if !inspectChunk(content) {
+					abortBoth()
+					return
 				}
 				if err := handle.RecordUpload(ctx, len(content)); err != nil {
 					abortBoth()
 					return
 				}
+				_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 				if _, err := targetConn.Write(content); err != nil {
 					abortBoth()
 					return
@@ -370,8 +484,8 @@ func visionRelay(
 			case visionCmdEnd:
 				unpadding = false
 			case visionCmdDirect:
-				anyDirect.Store(true)
-				// Drain bufio + TLS read-side buffers in exact wire order, flush to target, then direct-stream!
+				c2sDirect.Store(true)
+				// Drain bufio + TLS read-side buffers in exact wire order, inspect, flush to target, then direct-stream!
 				var brExtra []byte
 				if br, ok := r.(interface{ Buffered() int }); ok && br.Buffered() > 0 {
 					brExtra = make([]byte, br.Buffered())
@@ -379,24 +493,63 @@ func visionRelay(
 				}
 				tlsLeftover, raw := drainTLSConnBuffers(clientTLS)
 				if len(brExtra) > 0 {
+					if !inspectChunk(brExtra) {
+						abortBoth()
+						return
+					}
 					if err := handle.RecordUpload(ctx, len(brExtra)); err != nil {
 						abortBoth()
 						return
 					}
+					_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 					if _, err := targetConn.Write(brExtra); err != nil {
 						abortBoth()
 						return
 					}
 				}
 				if len(tlsLeftover) > 0 {
+					if !inspectChunk(tlsLeftover) {
+						abortBoth()
+						return
+					}
 					if err := handle.RecordUpload(ctx, len(tlsLeftover)); err != nil {
 						abortBoth()
 						return
 					}
+					_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 					if _, err := targetConn.Write(tlsLeftover); err != nil {
 						abortBoth()
 						return
 					}
+				}
+				// If client transitioned to Direct before enough first-packet bytes arrived (e.g. contentLen=0, cmd=Direct),
+				// finish bounded sniff on the raw socket BEFORE splicing!
+				if !sniffDone {
+					_ = raw.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+					rawSniff, readErr := audit.ReadSniffBufferWithPrefix(raw, sniffAcc)
+					_ = raw.SetReadDeadline(time.Time{})
+					if len(rawSniff) > len(sniffAcc) {
+						newlyRead := rawSniff[len(sniffAcc):]
+						if err := dialer.InspectFirstPayload(rawSniff); err != nil {
+							abortBoth()
+							return
+						}
+						if err := handle.RecordUpload(ctx, len(newlyRead)); err != nil {
+							abortBoth()
+							return
+						}
+						_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+						if _, err := targetConn.Write(newlyRead); err != nil {
+							abortBoth()
+							return
+						}
+					}
+					if readErr != nil && !isTimeoutErr(readErr) {
+						halfCloseWrite(targetConn)
+						return
+					}
+					sniffDone = true
+					sniffAcc = nil
 				}
 				directStreamHalf(ctx, targetConn, raw, handle, true, idleTimeout)
 				halfCloseWrite(targetConn)
@@ -415,8 +568,7 @@ func visionRelay(
 		uuidPrefixSent := false
 		paddingMode := true
 		filter := newTLSFilter()
-		recordRemaining := 0
-		var recordType byte
+		var recTracker tlsRecordTracker
 		buf := make([]byte, 32*1024)
 
 		for {
@@ -436,6 +588,7 @@ func visionRelay(
 						respHeaderSent = true
 						chunk = append([]byte{0x00, 0x00}, chunk...)
 					}
+					_ = clientTLS.SetWriteDeadline(time.Now().Add(writeTimeout))
 					if _, wErr := clientTLS.Write(chunk); wErr != nil {
 						abortBoth()
 						return
@@ -443,12 +596,7 @@ func visionRelay(
 				} else {
 					filter.inspect(chunk)
 
-					skip := recordRemaining
-					if skip < 0 {
-						skip = 0
-					}
-					var end int
-					end, recordRemaining, recordType = tlsRecordEnd(chunk, skip, recordType)
+					end := recTracker.feed(chunk)
 					isCompleteAppData := filter.isTLS && end > 0
 
 					var head, rest []byte
@@ -487,6 +635,7 @@ func visionRelay(
 						framed := encodeVisionPacket(piece, userUUID, !respHeaderSent, !uuidPrefixSent, cmd, longPad)
 						respHeaderSent = true
 						uuidPrefixSent = true
+						_ = clientTLS.SetWriteDeadline(time.Now().Add(writeTimeout))
 						if _, wErr := clientTLS.Write(framed); wErr != nil {
 							abortBoth()
 							return
@@ -494,8 +643,9 @@ func visionRelay(
 					}
 
 					if switchDirectNow {
-						anyDirect.Store(true)
+						s2cDirect.Store(true)
 						if len(rest) > 0 {
+							_ = rawClient.SetWriteDeadline(time.Now().Add(writeTimeout))
 							if _, wErr := rawClient.Write(rest); wErr != nil {
 								abortBoth()
 								return
@@ -507,6 +657,7 @@ func visionRelay(
 					}
 					if len(rest) > 0 {
 						// TLS 1.2 ended padding on record boundary; write trailing bytes over outer TLS unpadded.
+						_ = clientTLS.SetWriteDeadline(time.Now().Add(writeTimeout))
 						if _, wErr := clientTLS.Write(rest); wErr != nil {
 							abortBoth()
 							return
@@ -515,10 +666,11 @@ func visionRelay(
 				}
 			}
 			if err != nil {
-				if !respHeaderSent && !anyDirect.Load() {
+				if !respHeaderSent && !s2cDirect.Load() {
+					_ = clientTLS.SetWriteDeadline(time.Now().Add(writeTimeout))
 					_, _ = clientTLS.Write([]byte{0x00, 0x00})
 				}
-				if anyDirect.Load() {
+				if s2cDirect.Load() || c2sDirect.Load() {
 					halfCloseWrite(rawClient)
 				} else {
 					halfCloseWrite(clientTLS)
@@ -531,17 +683,28 @@ func visionRelay(
 	wg.Wait()
 }
 
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // directStreamHalf streams one half-duplex direction directly between two raw TCP sockets.
 // Re-evaluates handle.HasSpeedLimit() every chunk so dynamic panel speed-limit changes take
 // effect on active Vision Direct streams without disconnecting the user:
 //   - Unlimited users: 128 KiB chunked io.CopyN -> Linux kernel splice(2) zero-copy!
+//     (If a chunk times out AFTER transferring n > 0 bytes, deadlines are renewed rather than disconnecting slow active streams!)
 //   - Speed-limited users: 32 KiB user-space copy with token-bucket enforcement.
 func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.UserHandle, isUpload bool, idleTimeout time.Duration) {
+	writeTimeout := idleTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 60 * time.Second
+	}
 	var copyBuf []byte
 	for {
 		if idleTimeout > 0 {
 			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
 		}
+		_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
 		if !handle.HasSpeedLimit() {
 			n, err := io.CopyN(dst, src, visionSpliceChunk)
 			if n > 0 {
@@ -552,6 +715,10 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 				}
 			}
 			if err != nil {
+				if n > 0 && isTimeoutErr(err) {
+					// Active low-bandwidth stream (e.g. SSH/WebSocket) made forward progress before reaching 128 KiB.
+					continue
+				}
 				return
 			}
 			continue
@@ -571,6 +738,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 			if limErr != nil {
 				return
 			}
+			_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if _, wErr := dst.Write(copyBuf[:n]); wErr != nil {
 				return
 			}
@@ -637,10 +805,11 @@ type visionStreamConn struct {
 	r      io.Reader
 	uuid   [16]byte
 
-	readMu    sync.Mutex
-	readFirst bool
-	unpadding bool
-	readBuf   bytes.Buffer
+	readMu         sync.Mutex
+	readFirst      bool
+	unpadding      bool
+	zeroContentRun int
+	readBuf        bytes.Buffer
 
 	writeMu        sync.Mutex
 	respHeaderSent bool
@@ -697,11 +866,17 @@ func (v *visionStreamConn) Read(p []byte) (int, error) {
 		cLen := int(binary.BigEndian.Uint16(hdr[1:3]))
 		pLen := int(binary.BigEndian.Uint16(hdr[3:5]))
 		if cLen > 0 {
+			v.zeroContentRun = 0
 			content := make([]byte, cLen)
 			if _, err := io.ReadFull(v.r, content); err != nil {
 				return 0, err
 			}
 			v.readBuf.Write(content)
+		} else {
+			v.zeroContentRun++
+			if v.zeroContentRun > visionMaxZeroContentPacks {
+				return 0, errors.New("excessive consecutive empty vision padding blocks")
+			}
 		}
 		if pLen > 0 {
 			if _, err := io.CopyN(io.Discard, v.r, int64(pLen)); err != nil {
@@ -760,6 +935,13 @@ func (v *visionStreamConn) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func (v *visionStreamConn) CloseWrite() error {
+	if cw, ok := v.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 func halfCloseWrite(c net.Conn) {

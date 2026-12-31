@@ -372,17 +372,21 @@ func TestStage2_AnyTLS_V2_TCP_UoT_Fallback_Eviction(t *testing.T) {
 		t.Fatalf("expected cmdSYNACK for stream 1")
 	}
 
-	// 4. Stream 2: UDP-over-TCP v2 (sp.v2.udp-over-tcp.arpa, isConnect=0)
+	// 4. Stream 2: Spec-compliant UDP-over-TCP v2 (sp.v2.udp-over-tcp.arpa, isConnect=0)
+	// Header: [isConnect=0] [Initial Destination: UoT v2 0x00 IPv4 0.0.0.0:0]
+	// Packet: [UoT v2 ATYP 0x00=IPv4][IP][Port][len:2][payload]
 	uotHost := "sp.v2.udp-over-tcp.arpa"
 	var uotInit bytes.Buffer
-	uotInit.WriteByte(0x03) // Domain
+	uotInit.WriteByte(0x03) // RFC 1928 Domain for outer AnyTLS target
 	uotInit.WriteByte(byte(len(uotHost)))
 	uotInit.WriteString(uotHost)
 	uotInit.Write([]byte{0x00, 0x00}) // port 0
 	uotInit.WriteByte(0x00)           // isConnect=0
-	// First UDP packet: [Socks5Addr][len:2][payload]
+	// Mandatory initial Destination in UoT v2 header (ATYP=0x00 IPv4 0.0.0.0:0)
+	uotInit.Write([]byte{0x00, 0, 0, 0, 0, 0, 0})
+	// First UDP packet: [UoT v2 ATYP 0x00][IPv4][Port][len:2][payload]
 	udpMsg := []byte("anytls-uot-v2-udp-ok")
-	uotInit.WriteByte(0x01)
+	uotInit.WriteByte(0x00) // UoT v2 IPv4 = 0x00 (NOT 0x01!)
 	uotInit.Write(echoUDP.IP.To4())
 	uotInit.WriteByte(byte(echoUDP.Port >> 8))
 	uotInit.WriteByte(byte(echoUDP.Port))
@@ -1536,8 +1540,27 @@ func TestStage3_VLESS_LocalRealityOverride_And_BuiltinFallback(t *testing.T) {
 	_, _ = probeT.Write([]byte("GET / HTTP/1.1\r\nHost: builtin.local\r\n\r\n"))
 	tBody, _ := io.ReadAll(probeT)
 	_ = probeT.Close()
-	if !bytes.Contains(tBody, []byte("404 Not Found")) || !bytes.Contains(tBody, []byte("Server: nginx")) {
-		t.Fatalf("expected builtin HTTP/1.1 nginx 404 decoy response, got %q", string(tBody))
+	if !bytes.Contains(tBody, []byte("404 Not Found")) || !bytes.Contains(tBody, []byte("Date:")) || bytes.Contains(tBody, []byte("Server: nginx")) {
+		t.Fatalf("expected clean RFC-compliant builtin HTTP/1.1 404 response with Date and no forged Server header, got %q", string(tBody))
+	}
+
+	// 2b. Verify malformed HTTP garbage returns 400 Bad Request (P1-15) and returns in <1s (P0-5, no 10s cliff!)
+	tStart := time.Now()
+	probeBad, err := tls.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tlsPort)), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = probeBad.Write([]byte("BADGARBAGE\r\n\r\n"))
+	badBody, _ := io.ReadAll(probeBad)
+	_ = probeBad.Close()
+	if time.Since(tStart) > 2*time.Second {
+		t.Fatalf("expected instant fallback (<2s) on short garbage probe, took %v", time.Since(tStart))
+	}
+	if !bytes.Contains(badBody, []byte("400 Bad Request")) {
+		t.Fatalf("expected builtin HTTP/1.1 400 Bad Request on garbage probe, got %q", string(badBody))
 	}
 
 	// 3. Also verify HTTP/2 (ALPN: h2) probe against fallback_addr: "builtin" returns real HTTP/2 404 (zero PROTOCOL_ERROR!)
@@ -1556,7 +1579,7 @@ func TestStage3_VLESS_LocalRealityOverride_And_BuiltinFallback(t *testing.T) {
 	}
 	h2Body, _ := io.ReadAll(h2Resp.Body)
 	_ = h2Resp.Body.Close()
-	if h2Resp.ProtoMajor != 2 || h2Resp.StatusCode != 404 || h2Resp.Header.Get("Server") != "nginx" || !bytes.Contains(h2Body, []byte("404 Not Found")) {
+	if h2Resp.ProtoMajor != 2 || h2Resp.StatusCode != 404 || h2Resp.Header.Get("Server") != "" || !bytes.Contains(h2Body, []byte("404 page not found")) {
 		t.Fatalf("unexpected builtin HTTP/2 decoy response: proto=%s status=%d server=%q body=%q",
 			h2Resp.Proto, h2Resp.StatusCode, h2Resp.Header.Get("Server"), string(h2Body))
 	}

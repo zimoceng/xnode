@@ -51,12 +51,17 @@ func NewChainRouter(cfgs []config.OutboundConfig, logger *slog.Logger) (*ChainRo
 	return &ChainRouter{outbounds: cfgs, matcher: m}, nil
 }
 
-// Match returns the matching SOCKS5 outbound config for host, if any.
+// Match returns the matching SOCKS5 outbound config for a non-IP domain host, if any.
+// Literal IP addresses never match domain chain rules (preventing IP-literal SSRF bypass, P0-8).
 func (r *ChainRouter) Match(host string) *config.OutboundConfig {
 	if r == nil || r.matcher == nil {
 		return nil
 	}
-	gid := r.matcher.Match(host)
+	h := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+	if h == "" || net.ParseIP(h) != nil || strings.ContainsRune(h, '%') {
+		return nil
+	}
+	gid := r.matcher.Match(h)
 	if gid <= 0 || gid > len(r.outbounds) {
 		return nil
 	}

@@ -12,17 +12,17 @@
   | **AnyTLS v2** (`anytls`) | 纯 Go 实现 | `sha256` O(1) 多用户鉴权、PaddingScheme 动态下发、单 TLS 多路复用、UDP-over-TCP v2、未授权回落 |
   | **Hysteria2** (`hysteria2`) | 官方 `apernet/hysteria/core/v2 v2.14.1` + `extras/v2` | Salamander 混淆、原生 `RequestInfo` 单用户精确限速与账单、热踢线不断其余用户、BT/SNI 首包审计 |
   | **Mieru** (`mieru`) | 官方 `enfein/mieru/v3 v3.40.0` | 嵌入式原生引擎、TCP/UDP、单进程零重启用户热更新 |
-  | **Shadowsocks 2022** (`shadowsocks`) | 纯 Go SIP022 (`lukechampine.com/blake3`) | `aes-128-gcm` / `aes-256-gcm`、多用户 O(1) EIH 鉴权、抗重放 Salt 过滤器、TCP+UDP |
+  | **Shadowsocks 2022** (`shadowsocks`) | 纯 Go SIP022/SIP023 (`lukechampine.com/blake3`) | `aes-128-gcm` / `aes-256-gcm`、标准 SIP023 多用户 O(1) EIH、鉴权后时间分桶 Salt 与 UDP 2048-bit 防重放滑窗、TCP+UDP |
   | **Trojan** (`trojan`) | 纯 Go 实现 | TLS + TCP/UDP Associate + 首包缓冲透明回落伪装站点 |
 - **生产级稳定性与运维体验**：
   - **Soga 风格多节点简写**：同面板同协议直接写 `node_id: "39,37,38"`，自动展开为独立隔离节点实例。
-  - **面板宕机冷启动自愈**：将上次有效配置与用户列表以 `0600` 权限原子缓存在 `/var/lib/xiaov2b-node/cache`，即便面板返回 5xx/522 重启节点也能秒级恢复接客，待面板恢复后零丢账补报流量。
-  - **流媒体 / AI 域名分流 DNS 解锁**：原生 UDP DNS 路由器，遵循上游 TTL、支持外部 Clash/Mihomo 规则文件修改自动热重载，附带 `xnode dns-test <domain>` 一键诊断。
-  - **可选 SOCKS5 链式出站**：支持将指定流媒体域名通过外部家宽 SOCKS5 代理（含账密认证）转发。
-  - **安全防护与资源护栏**：全量 Bogon/IPv4-mapped IPv6 Post-DNS SSRF 防护、首包 TLS SNI / HTTP Host 嗅探、明文 BT/DHT 拦截、面板路由规则与本地审计规则无损合并、单进程/单用户连接与 UDP 会话硬上限、默认 `warn` 日志彻底杜绝 `journald` 日志风暴。
-  - **VLESS REALITY 本机覆盖与内置伪装**：支持面板自动下发或 `nodes[].reality` 本机覆盖（附 `xnode reality-key` 一键生成 X25519 密钥对与 ShortID）；`VLESS+TLS` / `AnyTLS` / `Trojan` 支持 `fallback_addr: "builtin"`（零 Nginx 内置标准 404 伪装回落）或外部 `127.0.0.1:80`。
-  - **纯 Go 内置自动证书（零 `lego` 臃肿依赖）**：基于 `golang.org/x/crypto/acme` 原生支持 `cert_mode: http`（HTTP-01）与 `cert_mode: dns`（原生 Cloudflare v4 REST API DNS-01，支持泛域名与无 80 端口环境），支持 `cert_domain` / `cert_key_length` (`ec-256`/`ec-384`/`2048`/`4096`)，到期前 30 天后台零停机自动热续签。
-  - **内置 `xnode` 终端交互控制面板**：支持仪表盘、向导式新增节点、保存前 `-check` 防呆校验、`cert` 证书状态、`dns-test`、Hysteria2 端口跳跃规则助手与一键升级。
+  - **面板宕机冷启动自愈与零丢账补报**：将上次有效配置与用户列表以 `0600` 权限 + HMAC 完整性校验 + `cache_max_age`（默认 `24h`）原子缓存在 `/var/lib/xiaov2b-node/cache`，并把面板故障期间的未上报流量增量持久化落盘；`/push` 与 `/alive` 解耦上报（避免重复计费），剔除用户自动回收尾量。
+  - **流媒体 / AI 域名分流 DNS 解锁**：原生 RFC 5452 校验 UDP/TCP DNS 路由器（支持 EDNS0 与 TC-to-TCP 回落、多上游故障转移、有界 LRU 缓存与外部 Clash/Mihomo 规则文件热重载），附带 `xnode dns-test <domain>` 一键诊断。
+  - **可选 SOCKS5 链式出站（TCP）**：支持将指定流媒体域名的 TCP 流量经由外部家宽 SOCKS5 代理（含 RFC 1929 账密认证与 Post-DNS SSRF 拦截）转发；UDP/HTTP3 流量直连出站。
+  - **安全防护与资源护栏**：全量 Bogon + IPv6 过渡段 Post-DNS SSRF 防护、首包重组（最高 8KB，防 1B 拆包与后量子 ClientHello 绕过）TLS SNI / HTTP Host 嗅探、明文 BT/DHT/BEP-15 拦截、全局共享 `max_conns` 与未认证前置并发信号量、默认 `warn` 日志与令牌自动脱敏。
+  - **VLESS REALITY 本机覆盖与内置伪装**：支持面板自动下发（含面板 `dest` SSRF 防护）或 `nodes[].reality` 本机覆盖（附 `xnode reality-key` 一键生成 X25519 密钥对与 ShortID）；`VLESS+TLS` / `AnyTLS` / `Trojan` 支持 `<1ms` 快速回落与 `fallback_addr: "builtin"`（标准 HTTP/2 & HTTP/1.1 404/400 回落）或外部 `127.0.0.1:80`。
+  - **纯 Go 内置自动证书（零 `lego` 臃肿依赖）**：基于 `golang.org/x/crypto/acme` 原生支持 `cert_mode: http`（HTTP-01）与 `cert_mode: dns`（原生 Cloudflare v4 REST API DNS-01，支持泛域名与无 80 端口环境），同域多节点共享单份 `ACMEManager` 防竞态，到期前 30 天后台零停机自动热续签。
+  - **内置 `xnode` 终端交互控制面板与安全升级**：支持仪表盘、向导式新增节点、保存前 `-check` 深度校验、Go YAML AST 结构化脱敏（`-show-config`）、`cert` 证书状态、`dns-test`、Hysteria2 双栈端口跳跃助手、以及锁定不可变 Release Tag + Fail-Closed SHA-256 校验与失败自动回滚的一键升级。
 
 ## 快速安装
 

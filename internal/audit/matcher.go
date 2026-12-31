@@ -42,7 +42,7 @@ type regexRule struct {
 //   - exact domain: O(1) hash map
 //   - suffix domain: O(labels) reversed-label trie
 //   - keyword: fast lowercased substring scan
-//   - regex: bounded precompiled regex list (capped at MaxRegexRules)
+//   - regex: bounded precompiled case-insensitive regex list (capped at MaxRegexRules)
 //
 // GroupIDs are 1-indexed; lower GroupID has higher precedence when multiple groups match.
 type DomainMatcher struct {
@@ -53,8 +53,18 @@ type DomainMatcher struct {
 	empty    bool
 }
 
-// NewDomainMatcher compiles all groups into an immutable, thread-safe DomainMatcher.
+// NewDomainMatcher compiles all groups strictly (returning error on invalid regex or unreadable file).
 func NewDomainMatcher(specs []RuleSpec, logger *slog.Logger) (*DomainMatcher, error) {
+	return newDomainMatcher(specs, logger, false)
+}
+
+// NewDomainMatcherLenient compiles all groups while skipping individual invalid regexes with a warning,
+// ensuring one malformed PCRE rule from a remote panel never disables all other block rules (P1-12).
+func NewDomainMatcherLenient(specs []RuleSpec, logger *slog.Logger) (*DomainMatcher, error) {
+	return newDomainMatcher(specs, logger, true)
+}
+
+func newDomainMatcher(specs []RuleSpec, logger *slog.Logger, skipBadRegex bool) (*DomainMatcher, error) {
 	m := &DomainMatcher{
 		exact: make(map[string]int),
 		root:  &trieNode{children: make(map[string]*trieNode)},
@@ -73,7 +83,12 @@ func NewDomainMatcher(specs []RuleSpec, logger *slog.Logger) (*DomainMatcher, er
 	}
 
 	addSuffix := func(suf string, gid int) {
-		suf = strings.TrimPrefix(strings.TrimPrefix(normalizeDomain(suf), "+."), ".")
+		suf = normalizeDomain(suf)
+		for strings.HasPrefix(suf, "*.") || strings.HasPrefix(suf, "+.") || strings.HasPrefix(suf, ".") {
+			suf = strings.TrimPrefix(suf, "*.")
+			suf = strings.TrimPrefix(suf, "+.")
+			suf = strings.TrimPrefix(suf, ".")
+		}
 		if suf == "" {
 			return
 		}
@@ -117,8 +132,19 @@ func NewDomainMatcher(specs []RuleSpec, logger *slog.Logger) (*DomainMatcher, er
 			}
 			return nil
 		}
-		re, err := regexp.Compile(pat)
+		// Match case-insensitively because domains are normalized to lowercase (P2-9).
+		compiledPat := pat
+		if !strings.HasPrefix(compiledPat, "(?i)") {
+			compiledPat = "(?i)" + compiledPat
+		}
+		re, err := regexp.Compile(compiledPat)
 		if err != nil {
+			if skipBadRegex {
+				if logger != nil {
+					logger.Warn("skipping invalid domain regex rule", "pattern", pat, "err", err)
+				}
+				return nil
+			}
 			return fmt.Errorf("invalid domain regex %q: %w", pat, err)
 		}
 		m.regexes = append(m.regexes, regexRule{re: re, groupID: gid})
@@ -219,12 +245,11 @@ func (m *DomainMatcher) Match(domain string) int {
 }
 
 // loadRuleFile parses plain domain lists AND Clash/Mihomo rule list syntax:
-//   - "netflix.com" or "+.netflix.com" or ".netflix.com" -> suffix
+//   - "netflix.com", "+.netflix.com", "*.netflix.com", ".netflix.com" -> suffix
 //   - "DOMAIN,api.openai.com" / "full:api.openai.com" -> exact
 //   - "DOMAIN-SUFFIX,netflix.com" / "domain:netflix.com" -> suffix
 //   - "DOMAIN-KEYWORD,abema" / "keyword:abema" -> keyword
-//   - "DOMAIN-REGEX,..." / "regexp:..." -> regex
-//   - Unsupported entries like IP-CIDR/GEOIP emit a warning and are skipped safely.
+//   - "DOMAIN-REGEX,..." / "regexp:..." -> regex (SplitN preserves commas inside {3,5} quantifiers!)
 func loadRuleFile(
 	path string,
 	gid int,
@@ -248,38 +273,46 @@ func loadRuleFile(
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, ";") {
 			continue
 		}
+		// Strip inline comments BEFORE stripping surrounding YAML quotes (P2-9).
+		if idx := strings.Index(line, " #"); idx > 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
 		// Strip YAML list bullet "- " and surrounding quotes if copied from Clash YAML.
 		line = strings.TrimPrefix(line, "- ")
 		line = strings.Trim(strings.TrimSpace(line), `"'`)
 		if line == "" {
 			continue
 		}
-		// Strip inline comments
-		if idx := strings.Index(line, " #"); idx > 0 {
-			line = strings.TrimSpace(line[:idx])
-		}
 
-		// Handle Clash CSV style: TYPE,VALUE[,POLICY]
-		if parts := strings.Split(line, ","); len(parts) >= 2 {
-			kind := strings.ToUpper(strings.TrimSpace(parts[0]))
-			val := strings.TrimSpace(parts[1])
+		// Handle Clash CSV style: TYPE,VALUE[,POLICY] using Cut first so DOMAIN-REGEX preserves commas!
+		if kindRaw, rest, ok := strings.Cut(line, ","); ok {
+			kind := strings.ToUpper(strings.TrimSpace(kindRaw))
 			switch kind {
 			case "DOMAIN":
-				addExact(val, gid)
+				val, _, _ := strings.Cut(rest, ",")
+				addExact(strings.Trim(strings.TrimSpace(val), `"'`), gid)
+				continue
 			case "DOMAIN-SUFFIX":
-				addSuffix(val, gid)
+				val, _, _ := strings.Cut(rest, ",")
+				addSuffix(strings.Trim(strings.TrimSpace(val), `"'`), gid)
+				continue
 			case "DOMAIN-KEYWORD":
-				addKeyword(val, gid)
+				val, _, _ := strings.Cut(rest, ",")
+				addKeyword(strings.Trim(strings.TrimSpace(val), `"'`), gid)
+				continue
 			case "DOMAIN-REGEX":
+				// Preserve regex quantifiers like {3,5} while stripping outer quotes if present.
+				val := strings.Trim(strings.TrimSpace(rest), `"'`)
 				if err := addRegex(val, gid); err != nil {
 					return fmt.Errorf("%s:%d: %w", path, lineNo, err)
 				}
-			default:
+				continue
+			case "IP-CIDR", "IP-CIDR6", "GEOIP", "SRC-IP-CIDR", "DST-PORT", "SRC-PORT", "PROCESS-NAME":
 				if logger != nil {
 					logger.Warn("skipping unsupported Clash rule entry", "file", path, "line", lineNo, "type", kind)
 				}
+				continue
 			}
-			continue
 		}
 
 		// Handle V2Ray/Xray prefix style
@@ -295,7 +328,7 @@ func loadRuleFile(
 			if err := addRegex(line[7:], gid); err != nil {
 				return fmt.Errorf("%s:%d: %w", path, lineNo, err)
 			}
-		case strings.HasPrefix(line, "+.") || strings.HasPrefix(line, "."):
+		case strings.HasPrefix(line, "+.") || strings.HasPrefix(line, "*.") || strings.HasPrefix(line, "."):
 			addSuffix(line, gid)
 		default:
 			// Plain domain like "netflix.com" -> suffix match (matches apex & subdomains).

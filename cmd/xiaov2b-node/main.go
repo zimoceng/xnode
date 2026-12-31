@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"flag"
@@ -14,13 +16,14 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	mierulog "github.com/enfein/mieru/v3/pkg/log"
+	"gopkg.in/yaml.v3"
 
 	"xiaov2b-node/internal/audit"
 	"xiaov2b-node/internal/config"
@@ -31,14 +34,15 @@ import (
 )
 
 var (
-	version   = "1.0.0"
+	version   = "1.1.0"
 	buildTime = "dev"
 )
 
 func main() {
 	cfgPath := flag.String("c", "config.yml", "path to YAML configuration file")
 	showVer := flag.Bool("v", false, "show version and exit")
-	checkOnly := flag.Bool("check", false, "validate config file and exit")
+	checkOnly := flag.Bool("check", false, "validate config file (including DNS, audit, outbounds, certs) and exit")
+	showConfig := flag.Bool("show-config", false, "print configuration YAML with all secrets masked and exit")
 	dnsTest := flag.String("dns-test", "", "test which DNS unlock rule matches and resolves a domain")
 	certStatus := flag.Bool("cert-status", false, "inspect stored ACME/TLS certificate status for configured nodes")
 	genReality := flag.Bool("gen-reality", false, "generate a VLESS REALITY X25519 keypair and ShortID and exit")
@@ -63,6 +67,21 @@ func main() {
 		return
 	}
 
+	if *showConfig {
+		raw, err := os.ReadFile(*cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read config error: %v\n", err)
+			os.Exit(1)
+		}
+		masked, err := maskConfigYAML(raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mask config error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(string(masked))
+		return
+	}
+
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
@@ -70,8 +89,15 @@ func main() {
 	}
 
 	if *checkOnly {
+		if err := runDeepConfigCheck(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "config check failed: %v\n", err)
+			os.Exit(1)
+		}
 		parts := make([]string, 0, len(cfg.Nodes))
 		for _, n := range cfg.Nodes {
+			if strings.HasPrefix(strings.ToLower(n.PanelURL), "http://") {
+				fmt.Fprintf(os.Stderr, "WARNING: node %q uses plaintext http:// panel_url (use https:// in production)\n", n.Name)
+			}
 			parts = append(parts, fmt.Sprintf("%s[%s#%d]", n.Name, n.NodeType, n.NodeID))
 		}
 		fmt.Printf("config OK (%d node(s) configured: %s)\n", len(cfg.Nodes), strings.Join(parts, ", "))
@@ -185,37 +211,81 @@ func main() {
 	if cfg.Audit.Sniff != nil {
 		sniffEnabled = *cfg.Audit.Sniff
 	}
+	preAuthCap := cfg.Runtime.MaxConns / 2
+	if preAuthCap < 256 {
+		preAuthCap = 256
+	}
+	if preAuthCap > 2048 {
+		preAuthCap = 2048
+	}
 	shared := node.SharedDeps{
-		Runtime:          cfg.Runtime,
-		CacheDir:         cfg.CacheDir,
-		CertDir:          cfg.CertDir,
-		DNS:              dnsRouter,
-		GlobalAuditMatch: auditMatcher,
-		ChainRouter:      chainRouter,
-		Sniff:            sniffEnabled,
-		Logger:           logger,
+		Runtime:           cfg.Runtime,
+		CacheDir:          cfg.CacheDir,
+		CacheMaxAge:       config.ParseDurationDefault(cfg.CacheMaxAge, 24*time.Hour),
+		CertDir:           cfg.CertDir,
+		DNS:               dnsRouter,
+		GlobalAuditMatch:  auditMatcher,
+		ChainRouter:       chainRouter,
+		GlobalActiveConns: &atomic.Int64{},
+		PreAuthSem:        make(chan struct{}, preAuthCap),
+		Sniff:             sniffEnabled,
+		Logger:            logger,
 	}
 
+	// Construct all nodes first, then start them concurrently so one slow/unreachable panel
+	// never blocks healthy nodes on the same VPS from coming online!
 	nodes := make([]*node.Node, 0, len(cfg.Nodes))
 	for _, nc := range cfg.Nodes {
+		if strings.HasPrefix(strings.ToLower(nc.PanelURL), "http://") {
+			logger.Warn("plaintext http:// panel_url configured; use https:// in production", "node", nc.Name)
+		}
 		nd, nErr := node.New(nc, shared)
 		if nErr != nil {
 			logger.Error("init node failed", "node", nc.Name, "err", nErr)
 			os.Exit(1)
 		}
-		if sErr := nd.Start(ctx); sErr != nil {
-			logger.Error("start node failed", "node", nc.Name, "err", sErr)
-			for _, started := range nodes {
-				started.Stop()
-			}
-			os.Exit(1)
-		}
 		nodes = append(nodes, nd)
 	}
 
-	logger.Info("xiaov2b-node ready", "version", version, "nodes", len(nodes))
-	<-ctx.Done()
+	var startedCount atomic.Int32
+	var fatalCount atomic.Int32
+	var startWG sync.WaitGroup
+	for i, nd := range nodes {
+		nc := cfg.Nodes[i]
+		startWG.Add(1)
+		go func(n *node.Node, name string) {
+			defer startWG.Done()
+			if sErr := n.Start(ctx); sErr != nil {
+				if ctx.Err() == nil {
+					logger.Error("start node failed", "node", name, "err", sErr)
+					fatalCount.Add(1)
+				}
+				return
+			}
+			startedCount.Add(1)
+		}(nd, nc.Name)
+	}
+
+	// Monitor concurrent startup: if EVERY node fails fatally before SIGTERM, exit non-zero cleanly!
+	allDone := make(chan struct{})
+	go func() {
+		startWG.Wait()
+		close(allDone)
+	}()
+
+	select {
+	case <-allDone:
+		if startedCount.Load() == 0 && ctx.Err() == nil {
+			logger.Error("all nodes failed to start; exiting", "failed", fatalCount.Load())
+			os.Exit(1)
+		}
+		logger.Info("xiaov2b-node ready", "version", version, "started", startedCount.Load(), "total", len(nodes))
+		<-ctx.Done()
+	case <-ctx.Done():
+	}
+
 	logger.Info("shutdown signal received, flushing traffic and closing nodes...")
+	startWG.Wait()
 
 	var wg sync.WaitGroup
 	for _, nd := range nodes {
@@ -227,6 +297,140 @@ func main() {
 	}
 	wg.Wait()
 	logger.Info("shutdown complete")
+}
+
+func runDeepConfigCheck(cfg *config.Config) error {
+	logger := initLogger(cfg.Log)
+	if _, err := dns.NewRouter(cfg.DNS, logger); err != nil {
+		return fmt.Errorf("dns config: %w", err)
+	}
+	if _, err := audit.NewDomainMatcher([]audit.RuleSpec{
+		{
+			GroupID:  1,
+			Name:     "global-block",
+			Domains:  cfg.Audit.BlockDomains,
+			Suffixes: cfg.Audit.BlockSuffixes,
+			Keywords: cfg.Audit.BlockKeywords,
+			Regexes:  cfg.Audit.BlockRegex,
+			Files:    cfg.Audit.RuleFiles,
+		},
+	}, logger); err != nil {
+		return fmt.Errorf("audit rules: %w", err)
+	}
+	if _, err := outbound.NewChainRouter(cfg.Outbounds, logger); err != nil {
+		return fmt.Errorf("outbounds: %w", err)
+	}
+	for i, n := range cfg.Nodes {
+		if n.CertMode == "file" {
+			if _, err := tls.LoadX509KeyPair(n.CertFile, n.KeyFile); err != nil {
+				return fmt.Errorf("nodes[%d] (%s): invalid cert_file/key_file: %w", i, n.Name, err)
+			}
+		}
+		if n.CertDomain != "" {
+			for _, dom := range tlsutil.ParseDomains(n.CertDomain) {
+				if !tlsutil.IsValidACMEDomain(dom) {
+					return fmt.Errorf("nodes[%d] (%s): invalid cert_domain %q", i, n.Name, dom)
+				}
+			}
+		}
+		if n.Reality != nil && strings.TrimSpace(n.Reality.PrivateKey) != "" {
+			raw := strings.TrimSpace(n.Reality.PrivateKey)
+			valid := false
+			for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+				if b, err := enc.DecodeString(raw); err == nil && len(b) == 32 {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
+					valid = true
+				}
+			}
+			if !valid {
+				return fmt.Errorf("nodes[%d] (%s): reality.private_key must decode to 32 bytes", i, n.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func maskConfigYAML(raw []byte) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	maskYAMLNode(&doc)
+	var out bytes.Buffer
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, err
+	}
+	_ = enc.Close()
+	return out.Bytes(), nil
+}
+
+func isSensitiveYAMLKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	for _, needle := range []string{
+		"panel_token", "password", "private_key", "obfs_password",
+		"api_token", "api_key", "secret", "token",
+	} {
+		if low == needle || strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskCommentSecrets(comment string) string {
+	if comment == "" {
+		return ""
+	}
+	lines := strings.Split(comment, "\n")
+	for i, line := range lines {
+		idx := strings.IndexByte(line, ':')
+		if idx <= 0 {
+			continue
+		}
+		keyPart := strings.TrimLeft(line[:idx], "#- \t")
+		if isSensitiveYAMLKey(keyPart) && strings.TrimSpace(line[idx+1:]) != "" {
+			lines[i] = line[:idx+1] + " \"***REDACTED***\""
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func maskYAMLNode(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	n.HeadComment = maskCommentSecrets(n.HeadComment)
+	n.LineComment = maskCommentSecrets(n.LineComment)
+	n.FootComment = maskCommentSecrets(n.FootComment)
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			v := n.Content[i+1]
+			k.HeadComment = maskCommentSecrets(k.HeadComment)
+			k.LineComment = maskCommentSecrets(k.LineComment)
+			k.FootComment = maskCommentSecrets(k.FootComment)
+			if k.Kind == yaml.ScalarNode && isSensitiveYAMLKey(k.Value) && v.Kind == yaml.ScalarNode && strings.TrimSpace(v.Value) != "" {
+				v.Value = "***REDACTED***"
+				v.Tag = "!!str"
+				v.HeadComment = maskCommentSecrets(v.HeadComment)
+				v.LineComment = maskCommentSecrets(v.LineComment)
+				v.FootComment = maskCommentSecrets(v.FootComment)
+				continue
+			}
+			maskYAMLNode(v)
+		}
+		return
+	}
+	for _, child := range n.Content {
+		maskYAMLNode(child)
+	}
 }
 
 func initLogger(lc config.LogConfig) *slog.Logger {
@@ -253,38 +457,8 @@ func applyRuntimeTuning(rc config.RuntimeConfig) {
 		debug.SetGCPercent(rc.GOGC)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" && rc.GOMEMLIMIT != "" {
-		if limit, err := parseMemBytes(rc.GOMEMLIMIT); err == nil && limit > 0 {
+		if limit, err := config.ParseMemoryLimitBytes(rc.GOMEMLIMIT); err == nil && limit > 0 {
 			debug.SetMemoryLimit(limit)
 		}
 	}
-}
-
-func parseMemBytes(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	multipliers := []struct {
-		suffix string
-		mult   int64
-	}{
-		{"GiB", 1024 * 1024 * 1024},
-		{"MiB", 1024 * 1024},
-		{"KiB", 1024},
-		{"GB", 1000 * 1000 * 1000},
-		{"MB", 1000 * 1000},
-		{"KB", 1000},
-		{"G", 1024 * 1024 * 1024},
-		{"M", 1024 * 1024},
-		{"K", 1024},
-		{"B", 1},
-	}
-	for _, m := range multipliers {
-		if strings.HasSuffix(s, m.suffix) {
-			numStr := strings.TrimSpace(strings.TrimSuffix(s, m.suffix))
-			v, err := strconv.ParseInt(numStr, 10, 64)
-			if err != nil {
-				return 0, err
-			}
-			return v * m.mult, nil
-		}
-	}
-	return strconv.ParseInt(s, 10, 64)
 }

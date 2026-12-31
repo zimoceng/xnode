@@ -19,11 +19,13 @@ import (
 
 // HotCert reloads PEM certificate and key files transparently whenever their mtime changes
 // (e.g. external acme.sh / certbot renewal with zero node downtime).
+// Uses TryLock to prevent 30s reload thundering herds and always advances lastCheck (P2-10).
 type HotCert struct {
 	certPath string
 	keyPath  string
 
 	mu        sync.RWMutex
+	reloadMu  sync.Mutex
 	cert      *tls.Certificate
 	certMtime time.Time
 	keyMtime  time.Time
@@ -64,7 +66,7 @@ func (h *HotCert) reload() error {
 	return nil
 }
 
-// GetCertificate implements tls.Config.GetCertificate with throttled 30s mtime checks.
+// GetCertificate implements tls.Config.GetCertificate with single-flight throttled 30s mtime checks (P2-10).
 func (h *HotCert) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	h.mu.RLock()
 	cert := h.cert
@@ -73,16 +75,24 @@ func (h *HotCert) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, erro
 	kMtime := h.keyMtime
 	h.mu.RUnlock()
 
-	if time.Since(lastCheck) >= 30*time.Second {
-		cStat, err1 := os.Stat(h.certPath)
-		kStat, err2 := os.Stat(h.keyPath)
-		if err1 == nil && err2 == nil && (!cStat.ModTime().Equal(cMtime) || !kStat.ModTime().Equal(kMtime)) {
-			if err := h.reload(); err == nil {
-				h.mu.RLock()
-				cert = h.cert
-				h.mu.RUnlock()
+	if time.Since(lastCheck) >= 30*time.Second && h.reloadMu.TryLock() {
+		defer h.reloadMu.Unlock()
+		// Re-check after acquiring TryLock
+		h.mu.RLock()
+		stillDue := time.Since(h.lastCheck) >= 30*time.Second
+		h.mu.RUnlock()
+		if stillDue {
+			cStat, err1 := os.Stat(h.certPath)
+			kStat, err2 := os.Stat(h.keyPath)
+			if err1 == nil && err2 == nil && (!cStat.ModTime().Equal(cMtime) || !kStat.ModTime().Equal(kMtime)) {
+				if err := h.reload(); err == nil {
+					h.mu.RLock()
+					cert = h.cert
+					h.mu.RUnlock()
+					return cert, nil
+				}
 			}
-		} else {
+			// ALWAYS advance lastCheck even on bad/partial cert on disk so handshakes never spin on disk I/O (P2-10).
 			h.mu.Lock()
 			h.lastCheck = time.Now()
 			h.mu.Unlock()
@@ -141,8 +151,8 @@ type ServerTLSOptions struct {
 }
 
 // BuildServerTLSConfig creates a hardened TLS 1.2+/1.3 server config from ServerTLSOptions.
-// When CertMode is "http" or "dns", it issues/reuses the ACME certificate and starts a background
-// auto-renewal loop bound to ctx.
+// When CertMode is "http" or "dns", it deduplicates managers process-wide per (certDir, domains)
+// so multi-node configs share one ACME renewal loop without racing on disk or rate limits (P1-9).
 func BuildServerTLSConfig(ctx context.Context, opts ServerTLSOptions) (*tls.Config, error) {
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -163,7 +173,7 @@ func BuildServerTLSConfig(ctx context.Context, opts ServerTLSOptions) (*tls.Conf
 		if len(domains) == 0 && strings.TrimSpace(opts.SNI) != "" {
 			domains = ParseDomains(opts.SNI)
 		}
-		mgr, err := NewACMEManager(ACMEOptions{
+		mgr, err := getOrCreateSharedACMEManager(ACMEOptions{
 			Mode:        mode,
 			Domains:     domains,
 			KeyLength:   opts.CertKeyLength,
@@ -183,7 +193,7 @@ func BuildServerTLSConfig(ctx context.Context, opts ServerTLSOptions) (*tls.Conf
 		if err != nil {
 			return nil, fmt.Errorf("ACME (%s) ensure cert failed: %w", mode, err)
 		}
-		mgr.StartRenewLoop(ctx)
+		mgr.EnsureRenewLoopStarted(ctx)
 		tlsCfg.GetCertificate = mgr.GetCertificate
 		return tlsCfg, nil
 

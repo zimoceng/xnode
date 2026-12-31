@@ -1,8 +1,11 @@
 package mieru
 
 import (
+	"container/list"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +33,10 @@ import (
 	"xiaov2b-node/internal/protocol"
 )
 
-const socks5ReplyNotAllowed uint8 = 0x02
+const (
+	socks5ReplyNotAllowed uint8 = 0x02
+	maxMieruUDPAddrMap          = 1024
+)
 
 var udpBufPool = sync.Pool{
 	New: func() any {
@@ -44,7 +50,9 @@ type Server struct {
 	deps protocol.Deps
 
 	mu            sync.Mutex
+	parentCtx     context.Context
 	mux           *mproto.Mux
+	lastUsers     []panel.User
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -56,7 +64,6 @@ func New(deps protocol.Deps) *Server {
 
 func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	ctx, cancel := context.WithCancel(parentCtx)
-	s.cancel = cancel
 
 	listenIP := s.deps.PanelConfig.ListenIP
 	if s.deps.NodeConfig.ListenIP != "" {
@@ -100,7 +107,10 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	}
 
 	s.mu.Lock()
+	s.parentCtx = parentCtx
+	s.cancel = cancel
 	s.mux = mux
+	s.lastUsers = append([]panel.User(nil), users...)
 	s.listenSummary = formatBindings(listenIP, bindings)
 	s.mu.Unlock()
 
@@ -115,6 +125,7 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 		mieruUsers = placeholderUserMap()
 	}
 	s.mu.Lock()
+	s.lastUsers = append([]panel.User(nil), users...)
 	mux := s.mux
 	s.mu.Unlock()
 	if mux != nil {
@@ -138,21 +149,66 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	if err != nil {
 		return err
 	}
+	newSummary := formatBindings(listenIP, bindings)
 	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIP, bindings, s.deps.NodeConfig.MTU)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	mux := s.mux
-	s.mu.Unlock()
-	if mux != nil {
-		if err := mux.UpdateEndpoints(endpoints); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		s.listenSummary = formatBindings(listenIP, bindings)
-		s.mu.Unlock()
+	tpCfg, err := s.buildTrafficPattern(nodeCfg)
+	if err != nil {
+		return err
 	}
+
+	s.mu.Lock()
+	oldMux := s.mux
+	oldSummary := s.listenSummary
+	oldCancel := s.cancel
+	parentCtx := s.parentCtx
+	usersCopy := append([]panel.User(nil), s.lastUsers...)
+	s.mu.Unlock()
+
+	if oldMux == nil {
+		return nil
+	}
+	if newSummary == oldSummary {
+		return nil
+	}
+
+	// Rebuild Mux cleanly when ports/transport change so removed ports never leak bound listeners!
+	if oldCancel != nil {
+		oldCancel()
+	}
+	_ = oldMux.Close()
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	mieruUsers := convertMieruUsers(usersCopy)
+	if len(mieruUsers) == 0 {
+		mieruUsers = placeholderUserMap()
+	}
+
+	newMux := mproto.NewMux(false)
+	newMux.SetTrafficPattern(tpCfg).
+		SetServerUsers(mieruUsers).
+		SetServerUserHintIsMandatory(s.deps.NodeConfig.UserHintMandatory).
+		SetServerTCPIdleTimeout(s.deps.TCPIdleTimeout).
+		SetEndpoints(endpoints)
+	if err := newMux.Start(); err != nil {
+		_ = newMux.Close()
+		cancel()
+		return fmt.Errorf("restart mieru mux on config update: %w", err)
+	}
+
+	s.mu.Lock()
+	s.mux = newMux
+	s.cancel = cancel
+	s.listenSummary = newSummary
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.acceptLoop(ctx, newMux)
 	return nil
 }
 
@@ -163,13 +219,16 @@ func (s *Server) ListenSummary() string {
 }
 
 func (s *Server) Close() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
 	s.mu.Lock()
+	cancel := s.cancel
 	mux := s.mux
+	s.cancel = nil
 	s.mux = nil
 	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 	var err error
 	if mux != nil {
 		err = mux.Close()
@@ -193,17 +252,29 @@ func (s *Server) acceptLoop(ctx context.Context, mux *mproto.Mux) {
 }
 
 func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
+	defer protocol.RecoverConn(s.deps.Logger, "mieru")
 	proxyConn := apicommon.WrapHierarchyConn(rawConn)
 	defer proxyConn.Close()
+
+	releasePreAuth, ok := protocol.AcquirePreAuth(ctx, s.deps.PreAuthSem)
+	if !ok {
+		return
+	}
+	defer releasePreAuth()
 
 	hsTimeout := s.deps.HandshakeTimeout
 	if hsTimeout <= 0 {
 		hsTimeout = 10 * time.Second
 	}
-	// Read SOCKS5 request BEFORE reading UserName() (enfein/mieru populates UserName on first decrypted frame).
+	// External watchdog timer defeats upstream enfein/mieru Session.Read()'s readDeadline.Store(0) reset!
+	// Even if a malicious client sends 3 bytes and stalls forever, watchdog closes proxyConn at hsTimeout.
+	hsWatchdog := time.AfterFunc(hsTimeout, func() {
+		_ = proxyConn.Close()
+	})
 	common.SetReadTimeout(proxyConn, hsTimeout)
 	req := &model.Request{}
 	err := req.ReadFromSocks5(proxyConn)
+	hsWatchdog.Stop()
 	common.SetReadTimeout(proxyConn, 0)
 	if err != nil {
 		if errors.Is(err, model.ErrUnrecognizedAddrType) {
@@ -220,6 +291,8 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	if userUUID == "" {
 		return
 	}
+
+	releasePreAuth()
 
 	clientIP := ""
 	if ra := proxyConn.RemoteAddr(); ra != nil {
@@ -270,6 +343,57 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	}
 }
 
+type udpAddrEntry struct {
+	key string
+	hdr []byte
+}
+
+// boundedAddrLRU caps per-UDP-associate SOCKS5 header cache to prevent OOM from random-destination floods.
+type boundedAddrLRU struct {
+	mu      sync.Mutex
+	maxSize int
+	items   map[string]*list.Element
+	order   *list.List
+}
+
+func newBoundedAddrLRU(maxSize int) *boundedAddrLRU {
+	return &boundedAddrLRU{
+		maxSize: maxSize,
+		items:   make(map[string]*list.Element, 32),
+		order:   list.New(),
+	}
+}
+
+func (l *boundedAddrLRU) Get(key string) ([]byte, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if el, ok := l.items[key]; ok {
+		l.order.MoveToFront(el)
+		return el.Value.(*udpAddrEntry).hdr, true
+	}
+	return nil, false
+}
+
+func (l *boundedAddrLRU) Put(key string, hdr []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if el, ok := l.items[key]; ok {
+		el.Value.(*udpAddrEntry).hdr = hdr
+		l.order.MoveToFront(el)
+		return
+	}
+	el := l.order.PushFront(&udpAddrEntry{key: key, hdr: hdr})
+	l.items[key] = el
+	for l.order.Len() > l.maxSize {
+		back := l.order.Back()
+		if back == nil {
+			break
+		}
+		l.order.Remove(back)
+		delete(l.items, back.Value.(*udpAddrEntry).key)
+	}
+}
+
 func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, handle *limiter.UserHandle) {
 	udpConn, err := net.ListenUDP("udp", nil)
 	if err != nil {
@@ -291,20 +415,24 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 	tracked := limiter.NewTrackedConn(ctx, proxyConn, handle)
 	tunnel := apicommon.NewPacketOverStreamTunnel(tracked)
 	idleTimeout := s.deps.UDPIdleTimeout
-	var addrMap sync.Map
+	if idleTimeout <= 0 {
+		idleTimeout = 2 * time.Minute
+	}
+	addrCache := newBoundedAddrLRU(maxMieruUDPAddrMap)
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		defer udpConn.Close()
+		defer func() {
+			_ = udpConn.Close()
+			_ = tunnel.Close()
+		}()
 		bufPtr := udpBufPool.Get().(*[]byte)
 		defer udpBufPool.Put(bufPtr)
 		buf := (*bufPtr)[:1<<16]
 		for {
-			if idleTimeout > 0 {
-				_ = udpConn.SetDeadline(time.Now().Add(idleTimeout))
-			}
+			_ = udpConn.SetDeadline(time.Now().Add(idleTimeout))
 			nr, err := tunnel.Read(buf)
 			if err != nil {
 				return
@@ -322,33 +450,32 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 			}
 			dstAddr := &net.UDPAddr{IP: dstIP, Port: addr.Port}
 			hdrCopy := append([]byte(nil), header...)
-			addrMap.Store(dstAddr.String(), hdrCopy)
+			addrCache.Put(dstAddr.String(), hdrCopy)
 			_, _ = udpConn.WriteToUDP(payload, dstAddr)
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
-		defer tunnel.Close()
+		defer func() {
+			_ = tunnel.Close()
+			_ = udpConn.Close()
+		}()
 		bufPtr := udpBufPool.Get().(*[]byte)
 		defer udpBufPool.Put(bufPtr)
 		buf := *bufPtr
 		payload := buf[constant.Socks5MaxUDPHeaderLen:]
 		for {
-			if idleTimeout > 0 {
-				_ = udpConn.SetDeadline(time.Now().Add(idleTimeout))
-			}
+			_ = udpConn.SetDeadline(time.Now().Add(idleTimeout))
 			nr, fromAddr, err := udpConn.ReadFromUDP(payload)
 			if err != nil {
 				return
 			}
-			var header []byte
-			if v, ok := addrMap.Load(fromAddr.String()); ok {
-				header = v.([]byte)
-			} else {
+			header, ok := addrCache.Get(fromAddr.String())
+			if !ok {
 				addrPart := protocol.EncodeUDPAddr(fromAddr)
 				header = append([]byte{0, 0, 0}, addrPart...)
-				addrMap.Store(fromAddr.String(), header)
+				addrCache.Put(fromAddr.String(), header)
 			}
 			start := constant.Socks5MaxUDPHeaderLen - len(header)
 			copy(buf[start:constant.Socks5MaxUDPHeaderLen], header)
@@ -460,9 +587,13 @@ func convertMieruUsers(users []panel.User) map[string]*appctlpb.User {
 }
 
 func placeholderUserMap() map[string]*appctlpb.User {
+	var rawName [16]byte
+	var rawPass [32]byte
+	_, _ = rand.Read(rawName[:])
+	_, _ = rand.Read(rawPass[:])
 	u := &appctlpb.User{
-		Name:     proto.String("__xiaov2b_placeholder__"),
-		Password: proto.String("__disabled_placeholder__"),
+		Name:     proto.String("disabled-" + hex.EncodeToString(rawName[:])),
+		Password: proto.String(hex.EncodeToString(rawPass[:])),
 	}
 	appctlcommon.HashUserPassword(u, false)
 	return appctlcommon.UserListToMap([]*appctlpb.User{u})

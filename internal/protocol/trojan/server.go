@@ -38,7 +38,8 @@ const (
 
 // Server implements a pure-Go Trojan server with transparent decoy fallback.
 type Server struct {
-	deps protocol.Deps
+	deps   protocol.Deps
+	tlsCfg *tls.Config
 
 	mu            sync.RWMutex
 	users         map[string]string // hex(sha224(uuid)) -> uuid
@@ -107,10 +108,10 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 		cancel()
 		return fmt.Errorf("trojan listen %s: %w", bindAddr, err)
 	}
-	tlsLn := tls.NewListener(rawLn, tlsCfg)
 
 	s.mu.Lock()
-	s.ln = tlsLn
+	s.tlsCfg = tlsCfg
+	s.ln = rawLn
 	s.cancel = cancel
 	hostDisp := listenIP
 	if hostDisp == "" {
@@ -120,7 +121,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	s.mu.Unlock()
 
 	s.wg.Add(1)
-	go s.acceptLoop(ctx, tlsLn)
+	go s.acceptLoop(ctx, rawLn)
 	return nil
 }
 
@@ -150,52 +151,99 @@ func (s *Server) Close() error {
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer s.wg.Done()
 	for {
-		c, err := ln.Accept()
+		c, err := protocol.AcceptWithBackoff(ctx, ln, s.deps.Logger, "trojan")
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			continue
+			return
 		}
 		go s.handleConn(ctx, c)
 	}
 }
 
-func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+func isLowerHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
+	defer protocol.RecoverConn(s.deps.Logger, "trojan")
+	defer raw.Close()
+
+	releasePreAuth, ok := protocol.AcquirePreAuth(ctx, s.deps.PreAuthSem)
+	if !ok {
+		return
+	}
+	defer releasePreAuth()
+
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 
 	hsTimeout := s.deps.HandshakeTimeout
 	if hsTimeout <= 0 {
 		hsTimeout = 10 * time.Second
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(hsTimeout))
 
-	br := bufio.NewReaderSize(conn, 8192)
-	// Peek first 58 bytes without consuming so unauthorized probes can be replayed cleanly to fallback!
-	peek, err := br.Peek(hashHexLen + 2)
+	_ = raw.SetDeadline(time.Now().Add(hsTimeout))
+	tlsConn := tls.Server(raw, s.tlsCfg)
+	hsCtx, cancelHS := context.WithTimeout(ctx, hsTimeout)
+	err := tlsConn.HandshakeContext(hsCtx)
+	cancelHS()
 	if err != nil {
-		// Short HTTP request (e.g. "GET / HTTP/1.1\r\n\r\n" < 58 bytes): replay whatever buffered to fallback!
-		if br.Buffered() > 0 && s.deps.NodeConfig.FallbackAddr != "" {
-			s.serveFallback(ctx, conn, br)
-		}
 		return
+	}
+	defer tlsConn.Close()
+
+	// Fast-path single Read: any non-hex byte in the first 56 bytes (e.g. HTTP "GET /", "POST ", "PRI *")
+	// triggers immediate (<1ms) fallback without waiting 10s for 58 bytes and without bufio.Reader error poisoning!
+	_ = tlsConn.SetDeadline(time.Now().Add(hsTimeout))
+	var initBuf [4096]byte
+	total := 0
+	for total < hashHexLen+2 {
+		n, rerr := tlsConn.Read(initBuf[total:])
+		if n > 0 {
+			prev := total
+			total += n
+			checkEnd := total
+			if checkEnd > hashHexLen {
+				checkEnd = hashHexLen
+			}
+			for i := prev; i < checkEnd; i++ {
+				if !isLowerHexByte(initBuf[i]) {
+					s.serveFallback(ctx, tlsConn, initBuf[:total])
+					return
+				}
+			}
+			if total > hashHexLen && initBuf[hashHexLen] != '\r' {
+				s.serveFallback(ctx, tlsConn, initBuf[:total])
+				return
+			}
+			if total >= hashHexLen+2 && initBuf[hashHexLen+1] != '\n' {
+				s.serveFallback(ctx, tlsConn, initBuf[:total])
+				return
+			}
+		}
+		if rerr != nil {
+			if total > 0 && s.deps.NodeConfig.FallbackAddr != "" {
+				s.serveFallback(ctx, tlsConn, initBuf[:total])
+			}
+			return
+		}
 	}
 
-	if peek[hashHexLen] != '\r' || peek[hashHexLen+1] != '\n' {
-		s.serveFallback(ctx, conn, br)
-		return
-	}
-	hashKey := string(peek[:hashHexLen])
+	hashKey := string(initBuf[:hashHexLen])
 	s.mu.RLock()
 	userUUID, ok := s.users[hashKey]
 	s.mu.RUnlock()
 	if !ok {
-		s.serveFallback(ctx, conn, br)
+		s.serveFallback(ctx, tlsConn, initBuf[:total])
 		return
 	}
 
-	// Valid Trojan user -> consume 58-byte hash+CRLF, read CMD + Socks5Addr + CRLF
-	_, _ = br.Discard(hashHexLen + 2)
+	// Valid Trojan user -> parse CMD + Socks5Addr + CRLF from clean non-poisoned reader
+	var bodyReader io.Reader = tlsConn
+	if total > hashHexLen+2 {
+		bodyReader = io.MultiReader(bytes.NewReader(initBuf[hashHexLen+2:total]), tlsConn)
+	}
+	br := bufio.NewReaderSize(bodyReader, 8192)
 	cmdByte, err := br.ReadByte()
 	if err != nil {
 		return
@@ -208,9 +256,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if _, err := io.ReadFull(br, crlf[:]); err != nil || crlf[0] != '\r' || crlf[1] != '\n' {
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	_ = tlsConn.SetDeadline(time.Time{})
 
-	handle, err := s.deps.Limiter.RegisterConn(userUUID, conn.RemoteAddr().String(), conn)
+	releasePreAuth()
+
+	handle, err := s.deps.Limiter.RegisterConn(userUUID, raw.RemoteAddr().String(), raw)
 	if err != nil {
 		return
 	}
@@ -223,7 +273,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		defer targetConn.Close()
-		clientConn := &bufferedConn{Conn: conn, br: br}
+		clientConn := &bufferedConn{Conn: tlsConn, br: br}
 		s.deps.Dialer.CopyBidiTCP(ctx, clientConn, targetConn, handle, s.deps.TCPIdleTimeout)
 
 	case cmdUDPAssociate:
@@ -231,12 +281,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		defer handle.ReleaseUDPSession()
-		s.handleUDP(ctx, conn, br, handle)
+		s.handleUDP(ctx, tlsConn, br, handle)
 	}
 }
 
-func (s *Server) serveFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader) {
-	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, br)
+func (s *Server) serveFallback(ctx context.Context, clientConn net.Conn, initialBytes []byte) {
+	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, initialBytes)
 }
 
 func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.Reader, handle *limiter.UserHandle) {
@@ -258,7 +308,12 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 	// Client -> Target UDP (Trojan UDP frame: [ATYP+ADDR+PORT] [Len:2] [\r\n] [Payload])
 	go func() {
 		defer wg.Done()
-		defer udpConn.Close()
+		defer func() {
+			_ = udpConn.Close()
+			// Break any stalled reply Write on clientConn so wg.Wait() never deadlocks!
+			_ = clientConn.SetWriteDeadline(time.Now())
+			_ = clientConn.Close()
+		}()
 		for {
 			_ = clientConn.SetReadDeadline(time.Now().Add(idle))
 			addr, err := protocol.ReadSocks5Addr(br)
@@ -287,6 +342,7 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 			if err := handle.RecordUpload(ctx, pLen); err != nil {
 				return
 			}
+			_ = udpConn.SetWriteDeadline(time.Now().Add(idle))
 			_, _ = udpConn.WriteToUDP(payload, &net.UDPAddr{IP: dstIP, Port: addr.Port})
 		}
 	}()
@@ -294,13 +350,20 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 	// Target UDP -> Client
 	go func() {
 		defer wg.Done()
-		defer clientConn.Close()
+		defer func() {
+			_ = clientConn.SetWriteDeadline(time.Now())
+			_ = clientConn.Close()
+			_ = udpConn.Close()
+		}()
 		buf := make([]byte, 65536)
 		for {
 			_ = udpConn.SetReadDeadline(time.Now().Add(idle))
 			n, fromAddr, err := udpConn.ReadFromUDP(buf)
 			if err != nil {
 				return
+			}
+			if n > 65535 {
+				continue
 			}
 			if err := handle.RecordDownload(ctx, n); err != nil {
 				return
@@ -315,6 +378,7 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 			frame.Write(buf[:n])
 
 			writeMu.Lock()
+			_ = clientConn.SetWriteDeadline(time.Now().Add(idle))
 			_, wErr := clientConn.Write(frame.Bytes())
 			writeMu.Unlock()
 			if wErr != nil {
@@ -333,6 +397,13 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.br.Read(p)
+}
+
+func (b *bufferedConn) CloseWrite() error {
+	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 var _ = errors.New

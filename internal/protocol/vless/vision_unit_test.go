@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestTLSRecordEnd_BoundariesAndCoalescedHandshake(t *testing.T) {
+func TestTLSRecordTracker_BoundariesCoalescedAndSplitHeader(t *testing.T) {
 	makeRec := func(typ byte, bodyLen int) []byte {
 		b := make([]byte, 5+bodyLen)
 		b[0], b[1], b[2] = typ, 0x03, 0x03
@@ -17,17 +17,47 @@ func TestTLSRecordEnd_BoundariesAndCoalescedHandshake(t *testing.T) {
 	// 1. Coalesced ServerHello (0x16) + CCS (0x14) + EncryptedExtensions (0x17) -> end MUST be 0 (contains handshake!)
 	coalesced := append(makeRec(0x16, 80), makeRec(0x14, 1)...)
 	coalesced = append(coalesced, makeRec(0x17, 200)...)
-	if end, rem, _ := tlsRecordEnd(coalesced, 0, 0); end != 0 || rem != 0 {
-		t.Fatalf("expected end=0 rem=0 for coalesced handshake+appdata, got end=%d rem=%d", end, rem)
+	var tr1 tlsRecordTracker
+	if end := tr1.feed(coalesced); end != 0 || tr1.skip != 0 {
+		t.Fatalf("expected end=0 skip=0 for coalesced handshake+appdata, got end=%d skip=%d", end, tr1.skip)
 	}
 
 	// 2. Complete 0x17 (100B payload = 105B) + trailing partial 0x17 (declares 200B, only 50B arrived)
 	rec1 := makeRec(0x17, 100)
 	rec2Full := makeRec(0x17, 200)
 	combined := append(rec1, rec2Full[:55]...)
-	end, rem, lastTyp := tlsRecordEnd(combined, 0, 0)
-	if end != 105 || rem != 150 || lastTyp != 0x17 {
-		t.Fatalf("expected end=105 rem=150 typ=0x17, got end=%d rem=%d typ=0x%02x", end, rem, lastTyp)
+	var tr2 tlsRecordTracker
+	if end := tr2.feed(combined); end != 105 || tr2.skip != 150 || tr2.typ != 0x17 {
+		t.Fatalf("expected end=105 skip=150 typ=0x17, got end=%d skip=%d typ=0x%02x", end, tr2.skip, tr2.typ)
+	}
+
+	// 3. Split RIGHT INSIDE the 5-byte TLS record header (P1-6 regression!)
+	full := makeRec(0x17, 64)
+	var tr3 tlsRecordTracker
+	if end := tr3.feed(full[:2]); end != 0 || tr3.hdrCarryLen != 2 {
+		t.Fatalf("expected end=0 hdrCarryLen=2 on 2-byte split, got end=%d carry=%d", end, tr3.hdrCarryLen)
+	}
+	if end := tr3.feed(full[2:]); end != len(full)-2 || tr3.skip != 0 {
+		t.Fatalf("expected complete record after header carry completion, got end=%d skip=%d", end, tr3.skip)
+	}
+}
+
+func TestParseVLESSAddonsFlow_UvarintOverflowNoPanic(t *testing.T) {
+	// P0-1 regression: wireType=2 (tag 0x0a) followed by math.MaxUint64 uvarint MUST NOT panic!
+	malicious := []byte{0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 'A', 'B'}
+	if got := parseVLESSAddonsFlow(malicious); got != "" {
+		t.Fatalf("expected empty flow on overflow uvarint, got %q", got)
+	}
+	// Another bit-63-set uvarint: 0x80..0x80 0x01 (1<<63)
+	malicious2 := []byte{0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}
+	if got := parseVLESSAddonsFlow(malicious2); got != "" {
+		t.Fatalf("expected empty flow on int64 min overflow uvarint, got %q", got)
+	}
+	// Valid flow must still parse cleanly
+	flow := "xtls-rprx-vision"
+	valid := append([]byte{0x0a, byte(len(flow))}, []byte(flow)...)
+	if got := parseVLESSAddonsFlow(valid); got != flow {
+		t.Fatalf("expected %q, got %q", flow, got)
 	}
 }
 

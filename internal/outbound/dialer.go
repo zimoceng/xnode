@@ -34,7 +34,7 @@ var copyBufPool = sync.Pool{
 	},
 }
 
-// Dialer performs policy-checked outbound dialing (domain audit -> chain/DNS unlock -> post-DNS SSRF -> dial).
+// Dialer performs policy-checked outbound dialing (literal SSRF -> domain audit -> chain/DNS unlock -> post-DNS SSRF -> dial).
 type Dialer struct {
 	DNS         *dns.Router
 	IPFilter    *audit.IPFilter
@@ -65,18 +65,54 @@ func (d *Dialer) CheckDomain(host string) error {
 	return nil
 }
 
-// DialTCP resolves host via chain or DNS unlock router, enforces post-DNS SSRF & domain audit, and dials TCP.
+// InspectFirstPayload checks a reassembled initial payload chunk for plaintext BT and SNI/HTTP Host audit rules.
+func (d *Dialer) InspectFirstPayload(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if d.BlockBT && audit.IsPlaintextBT(data) {
+		return ErrBlockedByBT
+	}
+	if d.Sniff {
+		if sniffed, _ := audit.SniffHost(data); sniffed != "" {
+			if err := d.CheckDomain(sniffed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// DialTCP enforces literal SSRF, domain audit, optional SOCKS5 chain (with pre-DNS SSRF check when BlockPrivate is on),
+// DNS unlock resolution, and post-DNS SSRF before dialing TCP (P0-8).
 func (d *Dialer) DialTCP(ctx context.Context, host string, port int) (net.Conn, error) {
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid destination port %d", port)
 	}
+
+	// 1. Always reject literal private/bogon/zone-scoped IPs BEFORE chain matching (P0-8).
+	if d.IPFilter != nil {
+		if isLit, blocked := d.IPFilter.IsBlockedLiteralHost(host); isLit {
+			if blocked {
+				return nil, fmt.Errorf("%w: %s", ErrBlockedBySSRF, host)
+			}
+		}
+	}
+
 	if err := d.CheckDomain(host); err != nil {
 		return nil, err
 	}
 
-	// Optional SOCKS5 chain outbound for matched domains (e.g. residential streaming egress)
+	// 2. Optional SOCKS5 chain outbound for matched non-IP domains
 	if d.Chain != nil && host != "" {
 		if ob := d.Chain.Match(host); ob != nil {
+			// Guard against attacker domain resolving to residential SOCKS5 LAN / cloud metadata (P0-8):
+			// when BlockPrivate is enabled and local DNS is available, verify resolved IP is non-private.
+			if d.IPFilter != nil && d.IPFilter.BlockPrivate && d.DNS != nil {
+				if ip, rErr := d.DNS.ResolveOne(ctx, host); rErr == nil && d.IPFilter.IsBlocked(ip) {
+					return nil, fmt.Errorf("%w: chain target %s resolved to blocked IP", ErrBlockedBySSRF, host)
+				}
+			}
 			return dialSOCKS5TCP(ctx, ob, host, port, d.DialTimeout)
 		}
 	}
@@ -109,6 +145,14 @@ func (d *Dialer) DialTCP(ctx context.Context, host string, port int) (net.Conn, 
 
 // ResolveAndCheckIP resolves host (honoring DNS unlock rules) and enforces post-DNS SSRF protection.
 func (d *Dialer) ResolveAndCheckIP(ctx context.Context, host string) (net.IP, error) {
+	if d.IPFilter != nil {
+		if isLit, blocked := d.IPFilter.IsBlockedLiteralHost(host); isLit {
+			if blocked {
+				return nil, fmt.Errorf("%w: %s", ErrBlockedBySSRF, host)
+			}
+		}
+	}
+
 	var ip net.IP
 	if parsed := net.ParseIP(host); parsed != nil {
 		ip = parsed
@@ -132,43 +176,51 @@ func (d *Dialer) ResolveAndCheckIP(ctx context.Context, host string) (net.IP, er
 }
 
 // CopyBidiTCP relays traffic bidirectionally using bounded 32KB pooled buffers,
-// enforcing optional first-packet plaintext BT blocking and idle timeout.
+// reassembling the initial payload up to 8KB to defeat 1-byte fragmentation bypasses on BT/SNI sniffing (P0-9).
 func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Conn, handle *limiter.UserHandle, idleTimeout time.Duration) {
 	tracked := limiter.NewTrackedConn(ctx, clientConn, handle)
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Client -> Target (upload; checks first packet for plaintext BT if enabled)
+	// Client -> Target (upload; reassembles initial header for BT/SNI sniffing if enabled)
 	go func() {
 		defer wg.Done()
+
+		if d.BlockBT || d.Sniff {
+			if idleTimeout > 0 {
+				_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
+			}
+			firstChunk, rErr := audit.ReadSniffBuffer(tracked)
+			if len(firstChunk) > 0 {
+				if d.InspectFirstPayload(firstChunk) != nil {
+					_ = targetConn.Close()
+					_ = clientConn.Close()
+					return
+				}
+				if idleTimeout > 0 {
+					_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
+				}
+				if _, wErr := targetConn.Write(firstChunk); wErr != nil {
+					halfCloseWrite(targetConn)
+					return
+				}
+			}
+			if rErr != nil {
+				halfCloseWrite(targetConn)
+				return
+			}
+		}
+
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
 		buf := *bufPtr
 
-		first := true
 		for {
 			if idleTimeout > 0 {
 				_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
 			}
 			nr, rErr := tracked.Read(buf)
 			if nr > 0 {
-				if first {
-					if d.BlockBT && audit.IsPlaintextBT(buf[:nr]) {
-						_ = targetConn.Close()
-						_ = clientConn.Close()
-						return
-					}
-					if d.Sniff {
-						if sniffed, _ := audit.SniffHost(buf[:nr]); sniffed != "" {
-							if d.CheckDomain(sniffed) != nil {
-								_ = targetConn.Close()
-								_ = clientConn.Close()
-								return
-							}
-						}
-					}
-					first = false
-				}
 				if idleTimeout > 0 {
 					_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
@@ -214,8 +266,7 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 }
 
 // SpliceBidiTCP performs chunked io.CopyN between two raw *net.TCPConn endpoints so Linux
-// transparently executes kernel splice(2) zero-copy while still reporting real-time accounting
-// every 2 MiB. Only call this when handle.HasSpeedLimit() == false and both conns are raw TCP!
+// transparently executes kernel splice(2) zero-copy while still reporting real-time accounting.
 func SpliceBidiTCP(clientRaw, targetRaw net.Conn, handle *limiter.UserHandle) {
 	var wg sync.WaitGroup
 	wg.Add(2)

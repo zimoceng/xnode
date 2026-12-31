@@ -1,0 +1,192 @@
+package limiter
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type stubCloser struct {
+	closed atomic.Bool
+}
+
+func (s *stubCloser) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+// P0-7: Concurrent SyncUsers eviction vs RegisterConn MUST NEVER leave an unkillable zombie connection!
+func TestEvictedUserRaceNeverCreatesZombie(t *testing.T) {
+	m := NewManager(Options{MaxConns: 1000, MaxConnsPerUser: 500})
+	for iter := 0; iter < 100; iter++ {
+		m.SyncUsers([]UserSpec{{ID: 1, UUID: "user-race"}})
+		var wg sync.WaitGroup
+		var registered []*stubCloser
+		var mu sync.Mutex
+
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cl := &stubCloser{}
+				h, err := m.RegisterConn("user-race", "198.51.100.1:1234", cl)
+				if err == nil {
+					mu.Lock()
+					registered = append(registered, cl)
+					mu.Unlock()
+					// Hold briefly then release if still alive
+					time.Sleep(time.Millisecond)
+					h.Release()
+				}
+			}()
+		}
+		// Evict concurrently
+		m.SyncUsers(nil)
+		wg.Wait()
+
+		// Every single connection that succeeded before/during eviction MUST have been closed by SyncUsers!
+		for idx, cl := range registered {
+			if !cl.closed.Load() {
+				t.Fatalf("iter %d: connection %d survived eviction (P0-7 zombie!)", iter, idx)
+			}
+		}
+		if got := m.ActiveConnCount(); got != 0 {
+			t.Fatalf("iter %d: leaked active conns: %d", iter, got)
+		}
+	}
+}
+
+// P1-2: Evicted user traffic MUST be salvaged into DrainTraffic() (both pre-eviction and late Release bytes).
+func TestEvictedUserTrafficSalvaged(t *testing.T) {
+	m := NewManager(Options{MaxConns: 100, MaxConnsPerUser: 10})
+	m.SyncUsers([]UserSpec{{ID: 42, UUID: "u42"}})
+
+	cl := &stubCloser{}
+	h, err := m.RegisterConn("u42", "203.0.113.5:5555", cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RecordUpload(context.Background(), 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RecordDownload(context.Background(), 5678); err != nil {
+		t.Fatal(err)
+	}
+
+	// Evict user BEFORE DrainTraffic runs!
+	m.SyncUsers(nil)
+	if !cl.closed.Load() {
+		t.Fatalf("expected connection to be closed on eviction")
+	}
+	// Simulate late final bytes recorded while goroutine unwinds before Release()
+	h.AddUploadOnly(100)
+	h.AddDownloadOnly(200)
+	h.Release()
+
+	drained := m.DrainTraffic()
+	td, ok := drained[42]
+	if !ok {
+		t.Fatalf("evicted user 42 traffic was lost! drained=%+v", drained)
+	}
+	if td[0] != 1334 || td[1] != 5878 {
+		t.Fatalf("expected salvaged traffic [1334 5878], got %+v", td)
+	}
+}
+
+// P1-7: ReleaseUDPSession() MUST be idempotent and never underflow udpSessions!
+func TestReleaseUDPSessionIdempotent(t *testing.T) {
+	m := NewManager(Options{MaxConns: 100, MaxConnsPerUser: 10, MaxUDPSessionsPerUser: 1})
+	m.SyncUsers([]UserSpec{{ID: 1, UUID: "u-udp"}})
+
+	h1, err := m.RegisterConn("u-udp", "203.0.113.1:1000", &stubCloser{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h1.Release()
+
+	if err := h1.AcquireUDPSession(); err != nil {
+		t.Fatalf("first AcquireUDPSession failed: %v", err)
+	}
+	// Second acquire must fail (limit=1)
+	if err := h1.AcquireUDPSession(); err == nil {
+		t.Fatalf("expected second AcquireUDPSession to hit limit=1")
+	}
+	// Double release must NOT decrement counter below 0!
+	h1.ReleaseUDPSession()
+	h1.ReleaseUDPSession()
+	h1.ReleaseUDPSession()
+
+	// Now acquire once -> must succeed, second acquire MUST STILL fail (proving no underflow!)
+	if err := h1.AcquireUDPSession(); err != nil {
+		t.Fatalf("re-acquire failed: %v", err)
+	}
+	if err := h1.AcquireUDPSession(); err == nil {
+		t.Fatalf("double ReleaseUDPSession underflowed udpSessions counter!")
+	}
+}
+
+// P2-1: Shared GlobalActiveConns enforces process-wide max_conns across multiple node Managers!
+func TestGlobalMaxConnsSharedAcrossNodes(t *testing.T) {
+	var global atomic.Int64
+	m1 := NewManager(Options{MaxConns: 2, MaxConnsPerUser: 10, GlobalActiveConns: &global})
+	m2 := NewManager(Options{MaxConns: 2, MaxConnsPerUser: 10, GlobalActiveConns: &global})
+	m1.SyncUsers([]UserSpec{{ID: 1, UUID: "u1"}})
+	m2.SyncUsers([]UserSpec{{ID: 2, UUID: "u2"}})
+
+	h1, err := m1.RegisterConn("u1", "198.51.100.1:1", &stubCloser{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h1.Release()
+
+	h2, err := m2.RegisterConn("u2", "198.51.100.2:2", &stubCloser{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Release()
+
+	// Third connection across either node MUST fail global max_conns=2!
+	if _, err := m1.RegisterConn("u1", "198.51.100.1:3", &stubCloser{}); err == nil {
+		t.Fatalf("expected 3rd connection to fail global max_conns=2")
+	}
+	if global.Load() != 2 {
+		t.Fatalf("expected global counter=2, got %d", global.Load())
+	}
+}
+
+// P2-11: IPv6 /64 prefix grouping + self-deduction prevents false device_limit lockout.
+func TestDeviceLimitIPv6Prefix64AndSelfDeduction(t *testing.T) {
+	m := NewManager(Options{EnforceDeviceLimit: true, MaxConns: 100, MaxConnsPerUser: 10})
+	m.SyncUsers([]UserSpec{{ID: 7, UUID: "u7", DeviceLimit: 1}})
+
+	// Two different temporary IPv6 addresses in the SAME /64 count as 1 device!
+	h1, err := m.RegisterConn("u7", "[2001:db8:abcd:1234::1]:1111", &stubCloser{})
+	if err != nil {
+		t.Fatalf("first IPv6 conn failed: %v", err)
+	}
+	h2, err := m.RegisterConn("u7", "[2001:db8:abcd:1234::beef]:2222", &stubCloser{})
+	if err != nil {
+		t.Fatalf("same /64 temporary IPv6 should share 1 device slot: %v", err)
+	}
+	// Different /64 must be rejected under device_limit=1
+	if _, err := m.RegisterConn("u7", "[2001:db8:abcd:9999::1]:3333", &stubCloser{}); err == nil {
+		t.Fatalf("expected different IPv6 /64 to hit device_limit=1")
+	}
+
+	// Snapshot reports 1 local IP to panel, panel echoes back remoteAlive[7]=1 (self-reported).
+	_, _ = m.SnapshotAlive(1)
+	m.UpdateRemoteAlive(map[int]int{7: 1})
+
+	// User disconnects Wi-Fi and switches to 5G (new IP) -> self-deduction means 0 other nodes active -> allowed!
+	h1.Release()
+	h2.Release()
+	h3, err := m.RegisterConn("u7", "198.51.100.99:4444", &stubCloser{})
+	if err != nil {
+		t.Fatalf("expected Wi-Fi->5G handoff to succeed with self-deduction, got: %v", err)
+	}
+	h3.Release()
+	_ = net.IPv4zero
+}

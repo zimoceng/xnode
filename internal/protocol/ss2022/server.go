@@ -12,13 +12,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/chacha20poly1305"
 	"lukechampine.com/blake3"
 
 	"xiaov2b-node/internal/audit"
@@ -27,20 +27,24 @@ import (
 	"xiaov2b-node/internal/protocol"
 )
 
-// Pure-Go SIP022 (Shadowsocks 2022) Multi-User EIH Server — ZERO sing-shadowsocks!
+// Pure-Go SIP022 / SIP023 (Shadowsocks 2022) Multi-User EIH Server — ZERO sing-shadowsocks!
 // Supports:
 //   - 2022-blake3-aes-128-gcm (16-byte PSK, TCP + UDP)
 //   - 2022-blake3-aes-256-gcm (32-byte PSK, TCP + UDP)
-//   - 2022-blake3-chacha20-poly1305 (32-byte PSK, TCP + UDP)
 
 const (
-	subkeyContext      = "shadowsocks 2022 session subkey"
-	typeClientStream   = 0
-	typeServerStream   = 1
-	maxTimeDiffSeconds = 30
-	maxChunkPayload    = 0x3fff // 16383 bytes per SIP022 spec
-	tagSize            = 16
-	maxPaddingLen      = 900
+	subkeyContext         = "shadowsocks 2022 session subkey"
+	identitySubkeyContext = "shadowsocks 2022 identity subkey"
+	typeClientStream      = 0
+	typeServerStream      = 1
+	maxTimeDiffSeconds    = 30
+	maxChunkPayload       = 0xffff // 65535 bytes per SIP022 spec
+	tagSize               = 16
+	maxPaddingLen         = 900
+	saltBucketDuration    = 45 * time.Second // 3 rotating buckets >= 90s retention (> 2 * 30s clock window)
+	saltMaxBucketEntries  = 262144
+	udpOutQueueSize       = 64
+	udpMinReplayHold      = 65 * time.Second
 )
 
 type cipherKind int
@@ -48,7 +52,6 @@ type cipherKind int
 const (
 	cipherAES128GCM cipherKind = iota + 1
 	cipherAES256GCM
-	cipherChaCha20Poly1305
 )
 
 type ssUser struct {
@@ -57,37 +60,129 @@ type ssUser struct {
 	hash [16]byte
 }
 
-// saltFilter rejects replayed salts within bounded memory.
+// saltFilter rejects replayed authenticated salts using time-based rotating buckets
+// (retaining every authenticated salt for >= 90s, strictly exceeding the +/-30s timestamp window).
 type saltFilter struct {
-	mu      sync.Mutex
-	current map[string]struct{}
-	prev    map[string]struct{}
-	maxSize int
+	mu           sync.Mutex
+	buckets      [3]map[string]struct{}
+	bucketStart  time.Time
+	bucketDur    time.Duration
+	maxPerBucket int
 }
 
-func newSaltFilter(maxSize int) *saltFilter {
+func newSaltFilter(bucketDur time.Duration, maxPerBucket int) *saltFilter {
+	if bucketDur <= 0 {
+		bucketDur = saltBucketDuration
+	}
+	if maxPerBucket <= 0 {
+		maxPerBucket = saltMaxBucketEntries
+	}
 	return &saltFilter{
-		current: make(map[string]struct{}, 4096),
-		prev:    make(map[string]struct{}, 4096),
-		maxSize: maxSize,
+		buckets: [3]map[string]struct{}{
+			make(map[string]struct{}, 1024),
+			make(map[string]struct{}, 1024),
+			make(map[string]struct{}, 1024),
+		},
+		bucketStart:  time.Now(),
+		bucketDur:    bucketDur,
+		maxPerBucket: maxPerBucket,
+	}
+}
+
+func (f *saltFilter) rotateLocked(now time.Time) {
+	elapsed := now.Sub(f.bucketStart)
+	if elapsed < f.bucketDur {
+		return
+	}
+	steps := int(elapsed / f.bucketDur)
+	if steps >= 3 {
+		for i := range f.buckets {
+			f.buckets[i] = make(map[string]struct{}, 1024)
+		}
+		f.bucketStart = now
+		return
+	}
+	for s := 0; s < steps; s++ {
+		f.buckets[2] = f.buckets[1]
+		f.buckets[1] = f.buckets[0]
+		f.buckets[0] = make(map[string]struct{}, 1024)
+		f.bucketStart = f.bucketStart.Add(f.bucketDur)
 	}
 }
 
 func (f *saltFilter) AddIfNew(salt []byte) bool {
+	return f.addIfNewAt(salt, time.Now())
+}
+
+func (f *saltFilter) addIfNewAt(salt []byte, now time.Time) bool {
 	k := string(salt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.current[k]; ok {
+	f.rotateLocked(now)
+	for i := range f.buckets {
+		if _, ok := f.buckets[i][k]; ok {
+			return false
+		}
+	}
+	if len(f.buckets[0]) >= f.maxPerBucket {
+		// Fail closed against memory-exhaustion flooding once bucket hits hard cap.
 		return false
 	}
-	if _, ok := f.prev[k]; ok {
+	f.buckets[0][k] = struct{}{}
+	return true
+}
+
+// udpReplayWindow implements a 2048-bit sliding anti-replay window for 64-bit UDP packet IDs.
+type udpReplayWindow struct {
+	initialized bool
+	maxID       uint64
+	bits        [32]uint64 // 32 * 64 = 2048 packets
+}
+
+const udpReplayWindowSize = 2048
+
+// CheckAndAccept returns true if packetID has not been seen and lies within the sliding window,
+// and marks packetID as accepted. Must be called ONLY AFTER AEAD authentication succeeds.
+func (w *udpReplayWindow) CheckAndAccept(id uint64) bool {
+	if !w.initialized {
+		w.initialized = true
+		w.maxID = id
+		w.bits[0] = 1
+		return true
+	}
+	if id > w.maxID {
+		shift := id - w.maxID
+		if shift >= udpReplayWindowSize {
+			w.bits = [32]uint64{}
+		} else {
+			wordShift := int(shift / 64)
+			bitShift := uint(shift % 64)
+			for i := len(w.bits) - 1; i >= 0; i-- {
+				var v uint64
+				if i-wordShift >= 0 {
+					v = w.bits[i-wordShift] << bitShift
+					if bitShift > 0 && i-wordShift-1 >= 0 {
+						v |= w.bits[i-wordShift-1] >> (64 - bitShift)
+					}
+				}
+				w.bits[i] = v
+			}
+		}
+		w.maxID = id
+		w.bits[0] |= 1
+		return true
+	}
+	diff := w.maxID - id
+	if diff >= udpReplayWindowSize {
 		return false
 	}
-	if len(f.current) >= f.maxSize {
-		f.prev = f.current
-		f.current = make(map[string]struct{}, 4096)
+	word := int(diff / 64)
+	bit := uint(diff % 64)
+	mask := uint64(1) << bit
+	if (w.bits[word] & mask) != 0 {
+		return false
 	}
-	f.current[k] = struct{}{}
+	w.bits[word] |= mask
 	return true
 }
 
@@ -118,12 +213,9 @@ func New(deps protocol.Deps) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive server_key: %w", err)
 	}
-	var ipskAES cipher.Block
-	if kind == cipherAES128GCM || kind == cipherAES256GCM {
-		ipskAES, err = aes.NewCipher(ipsk)
-		if err != nil {
-			return nil, err
-		}
+	ipskAES, err := aes.NewCipher(ipsk)
+	if err != nil {
+		return nil, err
 	}
 	return &Server{
 		deps:    deps,
@@ -131,7 +223,7 @@ func New(deps protocol.Deps) (*Server, error) {
 		keySize: keySize,
 		ipsk:    ipsk,
 		ipskAES: ipskAES,
-		salts:   newSaltFilter(65536),
+		salts:   newSaltFilter(saltBucketDuration, saltMaxBucketEntries),
 		users:   make(map[[16]byte]*ssUser, 512),
 	}, nil
 }
@@ -143,13 +235,14 @@ func parseCipher(name string) (cipherKind, int, error) {
 	case "2022-blake3-aes-256-gcm":
 		return cipherAES256GCM, 32, nil
 	case "2022-blake3-chacha20-poly1305":
-		return cipherChaCha20Poly1305, 32, nil
+		return 0, 0, errors.New("2022-blake3-chacha20-poly1305 does not support SIP023 multi-user EIH; configure 2022-blake3-aes-256-gcm or 2022-blake3-aes-128-gcm")
 	default:
-		return 0, 0, fmt.Errorf("unsupported ss2022 cipher %q (supported: 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm, 2022-blake3-chacha20-poly1305)", name)
+		return 0, 0, fmt.Errorf("unsupported ss2022 cipher %q (supported: 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm)", name)
 	}
 }
 
 // DeriveKey decodes either a base64 key of exact keySize or Xboard/xiaoV2b UUID-prefix UTF-8 bytes.
+// Never echoes raw secret bytes in error messages.
 func DeriveKey(secret string, keySize int) ([]byte, error) {
 	secret = strings.TrimSpace(secret)
 	if secret == "" {
@@ -159,7 +252,7 @@ func DeriveKey(secret string, keySize int) ([]byte, error) {
 		return dec, nil
 	}
 	if len(secret) < keySize {
-		return nil, fmt.Errorf("key %q shorter than %d bytes", secret, keySize)
+		return nil, fmt.Errorf("key length %d shorter than required %d bytes", len(secret), keySize)
 	}
 	key := make([]byte, keySize)
 	copy(key, secret[:keySize])
@@ -174,20 +267,36 @@ func (s *Server) newAEAD(key []byte) (cipher.AEAD, error) {
 			return nil, err
 		}
 		return cipher.NewGCM(blk)
-	case cipherChaCha20Poly1305:
-		return chacha20poly1305.New(key)
 	default:
 		return nil, errors.New("unknown cipher kind")
 	}
 }
 
 func (s *Server) deriveSubkey(psk, salt []byte) []byte {
+	return deriveContextKey(subkeyContext, psk, salt, s.keySize)
+}
+
+func deriveContextKey(ctxStr string, psk, salt []byte, keySize int) []byte {
 	mat := make([]byte, len(psk)+len(salt))
 	copy(mat, psk)
 	copy(mat[len(psk):], salt)
-	out := make([]byte, s.keySize)
-	blake3.DeriveKey(out, subkeyContext, mat)
+	out := make([]byte, keySize)
+	blake3.DeriveKey(out, ctxStr, mat)
 	return out
+}
+
+// ComputeTCPClientEIH derives the SIP023 TCP Extensible Identity Header:
+// identity_subkey = blake3.DeriveKey("shadowsocks 2022 identity subkey", iPSK || clientSalt)
+// EIH = AES_ECB_Encrypt(identity_subkey, blake3(uPSK)[:16])
+func ComputeTCPClientEIH(ipsk, clientSalt []byte, upskHash [16]byte) ([16]byte, error) {
+	var eih [16]byte
+	idSubkey := deriveContextKey(identitySubkeyContext, ipsk, clientSalt, len(ipsk))
+	blk, err := aes.NewCipher(idSubkey)
+	if err != nil {
+		return eih, err
+	}
+	blk.Encrypt(eih[:], upskHash[:])
+	return eih, nil
 }
 
 func computeUPSKHash(upsk []byte) [16]byte {
@@ -293,27 +402,25 @@ func (s *Server) Close() error {
 func (s *Server) tcpAcceptLoop(ctx context.Context, ln net.Listener) {
 	defer s.wg.Done()
 	for {
-		c, err := ln.Accept()
+		c, err := protocol.AcceptWithBackoff(ctx, ln, s.deps.Logger, "ss2022")
 		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			continue
+			return
 		}
 		go s.handleTCPConn(ctx, c)
 	}
 }
 
+// lookupUserByEIH implements SIP023 TCP EIH strictly per spec:
+// identity_subkey = blake3.DeriveKey("shadowsocks 2022 identity subkey", iPSK || clientSalt)
+// uHash = AES_ECB_Decrypt(identity_subkey, eih)  (NO XOR with salt in TCP mode!)
 func (s *Server) lookupUserByEIH(salt, eih []byte) (*ssUser, error) {
-	if s.ipskAES == nil {
-		return nil, errors.New("multi-user EIH requires AES-128/256-GCM cipher")
+	idSubkey := deriveContextKey(identitySubkeyContext, s.ipsk, salt, s.keySize)
+	blk, err := aes.NewCipher(idSubkey)
+	if err != nil {
+		return nil, err
 	}
-	var dec [16]byte
-	s.ipskAES.Decrypt(dec[:], eih)
 	var uHash [16]byte
-	for i := 0; i < 16; i++ {
-		uHash[i] = dec[i] ^ salt[i]
-	}
+	blk.Decrypt(uHash[:], eih)
 	s.mu.RLock()
 	u, ok := s.users[uHash]
 	s.mu.RUnlock()
@@ -323,8 +430,38 @@ func (s *Server) lookupUserByEIH(salt, eih []byte) (*ssUser, error) {
 	return u, nil
 }
 
+// drainAuthFail mitigates active-probing length/timing oracles by reading a randomized
+// bounded amount of data with a short randomized timeout before closing the TCP socket.
+func drainAuthFail(ctx context.Context, conn net.Conn) {
+	nRand, _ := rand.Int(rand.Reader, big.NewInt(700))
+	delay := time.Duration(150+nRand.Int64()) * time.Millisecond
+	bytesRand, _ := rand.Int(rand.Reader, big.NewInt(4096))
+	maxDrain := int64(512 + bytesRand.Int64())
+
+	_ = conn.SetReadDeadline(time.Now().Add(delay))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.CopyN(io.Discard, conn, maxDrain)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		_ = conn.SetReadDeadline(time.Now())
+		<-done
+	}
+}
+
 func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
+	defer protocol.RecoverConn(s.deps.Logger, "ss2022")
 	defer raw.Close()
+
+	releasePreAuth, ok := protocol.AcquirePreAuth(ctx, s.deps.PreAuthSem)
+	if !ok {
+		return
+	}
+	defer releasePreAuth()
+
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
@@ -333,31 +470,22 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	if hsTimeout <= 0 {
 		hsTimeout = 10 * time.Second
 	}
-	_ = raw.SetReadDeadline(time.Now().Add(hsTimeout))
+	_ = raw.SetDeadline(time.Now().Add(hsTimeout))
 
-	// 1. Read client salt (keySize bytes)
+	// 1. Read client salt (keySize bytes) — DO NOT insert into saltFilter before authentication!
 	clientSalt := make([]byte, s.keySize)
 	if _, err := io.ReadFull(raw, clientSalt); err != nil {
 		return
 	}
-	if !s.salts.AddIfNew(clientSalt) {
-		return // replay detected
-	}
 
-	// 2. Authenticate user via EIH (for AES-128/256 multi-user) or single-user fallback
-	var user *ssUser
-	if s.ipskAES != nil {
-		var eih [16]byte
-		if _, err := io.ReadFull(raw, eih[:]); err != nil {
-			return
-		}
-		u, err := s.lookupUserByEIH(clientSalt, eih[:])
-		if err != nil {
-			return
-		}
-		user = u
-	} else {
-		// ChaCha20-Poly1305 SIP022 is single-user iPSK per spec (no EIH).
+	// 2. Authenticate user via SIP023 TCP EIH
+	var eih [16]byte
+	if _, err := io.ReadFull(raw, eih[:]); err != nil {
+		return
+	}
+	user, err := s.lookupUserByEIH(clientSalt, eih[:])
+	if err != nil {
+		drainAuthFail(ctx, raw)
 		return
 	}
 
@@ -368,22 +496,31 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	}
 
 	var rNonce [12]byte
-	// 4. Read Fixed Header (type:1 + timestamp:8 + varLen:2 + tag:16 = 27 bytes)
+	// 4. Read & authenticate Fixed Header (type:1 + timestamp:8 + varLen:2 + tag:16 = 27 bytes)
 	encFixed := make([]byte, 11+tagSize)
 	if _, err := io.ReadFull(raw, encFixed); err != nil {
 		return
 	}
 	fixed, err := reqAEAD.Open(nil, rNonce[:], encFixed, nil)
 	if err != nil || len(fixed) != 11 || fixed[0] != typeClientStream {
+		drainAuthFail(ctx, raw)
 		return
 	}
 	incNonce(&rNonce)
 	ts := int64(binary.BigEndian.Uint64(fixed[1:9]))
 	if math.Abs(float64(time.Now().Unix()-ts)) > maxTimeDiffSeconds {
+		drainAuthFail(ctx, raw)
 		return
 	}
 	varLen := int(binary.BigEndian.Uint16(fixed[9:11]))
 	if varLen < 4 || varLen > maxChunkPayload {
+		drainAuthFail(ctx, raw)
+		return
+	}
+
+	// Insert salt ONLY AFTER cryptographic AEAD + timestamp verification succeeded!
+	if !s.salts.AddIfNew(clientSalt) {
+		drainAuthFail(ctx, raw)
 		return
 	}
 
@@ -394,10 +531,11 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	}
 	varPlain, err := reqAEAD.Open(nil, rNonce[:], encVar, nil)
 	if err != nil {
+		drainAuthFail(ctx, raw)
 		return
 	}
 	incNonce(&rNonce)
-	_ = raw.SetReadDeadline(time.Time{})
+	_ = raw.SetDeadline(time.Time{})
 
 	dstAddr, consumed, err := protocol.ParseSocks5Addr(varPlain)
 	if err != nil {
@@ -412,6 +550,12 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 		return
 	}
 	initialPayload := rest[2+padLen:]
+	// Per SIP022 spec, padding must be non-empty when initial payload is empty.
+	if padLen == 0 && len(initialPayload) == 0 {
+		return
+	}
+
+	releasePreAuth()
 
 	// 6. Register connection with per-node limiter (enforces max_conns + device_limit + eviction)
 	handle, err := s.deps.Limiter.RegisterConn(user.uuid, raw.RemoteAddr().String(), raw)
@@ -420,9 +564,11 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	}
 	defer handle.Release()
 
-	// 7. BT first-packet check on initial payload
-	if len(initialPayload) > 0 && s.deps.Dialer.BlockBT && audit.IsPlaintextBT(initialPayload) {
-		return
+	// 7. Full first-packet audit (BT + SNI/HTTP Host) on 0-RTT initialPayload BEFORE dialing target!
+	if len(initialPayload) > 0 {
+		if err := s.deps.Dialer.InspectFirstPayload(initialPayload); err != nil {
+			return
+		}
 	}
 
 	// 8. Dial target (DNS unlock -> post-DNS SSRF -> TCP connect)
@@ -432,20 +578,17 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	}
 	defer targetConn.Close()
 
+	// 9. Seed initialPayload into ssConn.readBuf so CopyBidiTCP reassembles partial 0-RTT
+	//    TLS ClientHello / HTTP headers across subsequent chunks, bills Upload, and forwards cleanly!
+	var initCopy []byte
 	if len(initialPayload) > 0 {
-		if err := handle.RecordUpload(ctx, len(initialPayload)); err != nil {
-			return
-		}
-		if _, err := targetConn.Write(initialPayload); err != nil {
-			return
-		}
+		initCopy = append([]byte(nil), initialPayload...)
 	}
-
-	// 9. Wrap raw conn in SIP022 AEAD chunk stream conn and relay!
 	ssConn := &ss2022StreamConn{
 		Conn:       raw,
 		readAEAD:   reqAEAD,
 		readNonce:  rNonce,
+		readBuf:    initCopy,
 		server:     s,
 		userPSK:    user.upsk,
 		clientSalt: clientSalt,
@@ -571,7 +714,20 @@ func (c *ss2022StreamConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
-// --- SS-2022 Multi-User UDP (SIP022 AES-GCM Separate Header + EIH) ---
+func (c *ss2022StreamConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+// --- SS-2022 Multi-User UDP (SIP022 AES-GCM Separate Header + EIH + 2048-bit Anti-Replay + Async Dispatch) ---
+
+type udpOutPkt struct {
+	host    string
+	port    int
+	payload []byte
+}
 
 type udpSession struct {
 	sessionID  uint64
@@ -581,8 +737,26 @@ type udpSession struct {
 	remoteConn *net.UDPConn
 	aead       cipher.AEAD
 	pktID      uint64
+	replay     udpReplayWindow
 	lastActive time.Time
+	outCh      chan udpOutPkt
+	doneCh     chan struct{}
+	closeOnce  sync.Once
 	mu         sync.Mutex
+}
+
+func (sess *udpSession) close(sessions *sync.Map, sessKey string) {
+	sess.closeOnce.Do(func() {
+		if sessions != nil {
+			if cur, ok := sessions.Load(sessKey); ok && cur == sess {
+				sessions.Delete(sessKey)
+			}
+		}
+		close(sess.doneCh)
+		_ = sess.remoteConn.Close()
+		sess.handle.ReleaseUDPSession()
+		sess.handle.Release()
+	})
 }
 
 func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
@@ -592,23 +766,20 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 	}
 	var sessions sync.Map // key: clientAddr|sessionID -> *udpSession
 
-	// Periodic idle UDP session GC
+	// Periodic idle UDP session GC (enforces >= 65s minimum hold so replay window covers +/-30s clock window).
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		idle := s.deps.UDPIdleTimeout
-		if idle <= 0 {
-			idle = 2 * time.Minute
+		if idle < udpMinReplayHold {
+			idle = udpMinReplayHold
 		}
 		for {
 			select {
 			case <-ctx.Done():
 				sessions.Range(func(k, v any) bool {
 					sess := v.(*udpSession)
-					_ = sess.remoteConn.Close()
-					sess.handle.ReleaseUDPSession()
-					sess.handle.Release()
-					sessions.Delete(k)
+					sess.close(&sessions, k.(string))
 					return true
 				})
 				return
@@ -620,10 +791,7 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 					expired := now.Sub(sess.lastActive) > idle || !s.deps.Limiter.IsActive(sess.user.uuid)
 					sess.mu.Unlock()
 					if expired {
-						_ = sess.remoteConn.Close()
-						sess.handle.ReleaseUDPSession()
-						sess.handle.Release()
-						sessions.Delete(k)
+						sess.close(&sessions, k.(string))
 					}
 					return true
 				})
@@ -648,8 +816,9 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 		var sepHdr [16]byte
 		s.ipskAES.Decrypt(sepHdr[:], buf[:16])
 		sessionID := binary.BigEndian.Uint64(sepHdr[:8])
+		clientPktID := binary.BigEndian.Uint64(sepHdr[8:16])
 
-		// 2. Decrypt EIH with AES-ECB(iPSK) XOR sepHdr
+		// 2. Decrypt UDP EIH with AES-ECB(iPSK) XOR sepHdr (per SIP023 UDP spec)
 		var eihDec [16]byte
 		s.ipskAES.Decrypt(eihDec[:], buf[16:32])
 		var uHash [16]byte
@@ -682,15 +851,11 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 			continue
 		}
 		addr, consumed, err := protocol.ParseSocks5Addr(body[11+padLen:])
-		if err != nil {
+		if err != nil || addr.Port <= 0 || addr.Port > 65535 {
 			continue
 		}
-		payload := body[11+padLen+consumed:]
-		if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
-			continue
-		}
-		dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, addr.Host)
-		if err != nil {
+		rawPayload := body[11+padLen+consumed:]
+		if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(rawPayload) {
 			continue
 		}
 
@@ -699,6 +864,10 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 		if v, loaded := sessions.Load(sessKey); loaded {
 			sess = v.(*udpSession)
 			sess.mu.Lock()
+			if !sess.replay.CheckAndAccept(clientPktID) {
+				sess.mu.Unlock()
+				continue // UDP packet replay rejected!
+			}
 			sess.lastActive = time.Now()
 			sess.mu.Unlock()
 		} else {
@@ -724,24 +893,51 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 				remoteConn: remoteUDP,
 				aead:       aead,
 				lastActive: time.Now(),
+				outCh:      make(chan udpOutPkt, udpOutQueueSize),
+				doneCh:     make(chan struct{}),
 			}
+			sess.replay.CheckAndAccept(clientPktID)
 			sessions.Store(sessKey, sess)
+			go s.udpSenderLoop(ctx, sess, &sessions, sessKey)
 			go s.udpReplyLoop(ctx, pc, sess, &sessions, sessKey)
 		}
 
-		if err := sess.handle.RecordUpload(ctx, len(payload)); err == nil {
-			_, _ = sess.remoteConn.WriteToUDP(payload, &net.UDPAddr{IP: dstIP, Port: addr.Port})
+		// Non-blocking enqueue to per-session sender goroutine so DNS/rate-limit never stalls udpServeLoop!
+		pktCopy := append([]byte(nil), rawPayload...)
+		select {
+		case sess.outCh <- udpOutPkt{host: addr.Host, port: addr.Port, payload: pktCopy}:
+		case <-sess.doneCh:
+		default:
+			// Drop overflow packet for this session instead of head-of-line blocking other users.
+		}
+	}
+}
+
+func (s *Server) udpSenderLoop(ctx context.Context, sess *udpSession, sessions *sync.Map, sessKey string) {
+	defer protocol.RecoverConn(s.deps.Logger, "ss2022-udp-send")
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sess.doneCh:
+			return
+		case pkt := <-sess.outCh:
+			dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, pkt.host)
+			if err != nil {
+				continue
+			}
+			if err := sess.handle.RecordUpload(ctx, len(pkt.payload)); err != nil {
+				sess.close(sessions, sessKey)
+				return
+			}
+			_, _ = sess.remoteConn.WriteToUDP(pkt.payload, &net.UDPAddr{IP: dstIP, Port: pkt.port})
 		}
 	}
 }
 
 func (s *Server) udpReplyLoop(ctx context.Context, srvPC *net.UDPConn, sess *udpSession, sessions *sync.Map, sessKey string) {
-	defer func() {
-		_ = sess.remoteConn.Close()
-		sess.handle.ReleaseUDPSession()
-		sess.handle.Release()
-		sessions.Delete(sessKey)
-	}()
+	defer protocol.RecoverConn(s.deps.Logger, "ss2022-udp-recv")
+	defer sess.close(sessions, sessKey)
 
 	// Generate random server session ID and derive server reply AEAD key.
 	var srvSessBytes [8]byte

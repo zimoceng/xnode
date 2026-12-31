@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -32,7 +33,7 @@ type ClientOptions struct {
 	HTTPTimeout time.Duration
 }
 
-// FlexInt tolerates JSON integers encoded as numbers, strings, or null.
+// FlexInt tolerates JSON integers encoded as numbers, strings, or null, rejecting NaN/Inf (P2-8).
 type FlexInt int
 
 func (fi *FlexInt) UnmarshalJSON(b []byte) error {
@@ -48,11 +49,12 @@ func (fi *FlexInt) UnmarshalJSON(b []byte) error {
 	}
 	v, err := strconv.Atoi(s)
 	if err != nil {
-		if f, fErr := strconv.ParseFloat(s, 64); fErr == nil {
+		f, fErr := strconv.ParseFloat(s, 64)
+		if fErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= math.MinInt32 && f <= math.MaxInt32 {
 			*fi = FlexInt(int(f))
 			return nil
 		}
-		return err
+		return fmt.Errorf("invalid FlexInt %q", s)
 	}
 	*fi = FlexInt(v)
 	return nil
@@ -192,18 +194,18 @@ type NodeConfigResp struct {
 	ServerKey string `json:"server_key"`
 
 	// Trojan / AnyTLS / Hysteria2 / VLESS
-	Host           string          `json:"host"`
-	ServerName     string          `json:"server_name"`
-	TLS            FlexInt         `json:"tls"` // 0=none, 1=tls, 2=reality
-	TLSSettings    *TLSSettings    `json:"tls_settings"`
-	Flow           string          `json:"flow"` // e.g. "xtls-rprx-vision"
-	Network        string          `json:"network"`
-	PaddingScheme  json.RawMessage `json:"padding_scheme"`
-	Obfs           string          `json:"obfs"`
-	ObfsPassword   string          `json:"obfs_password"`
-	UpMbps         FlexInt         `json:"up_mbps"`
-	DownMbps       FlexInt         `json:"down_mbps"`
-	IgnoreCliBW    FlexBool        `json:"ignore_client_bandwidth"`
+	Host          string          `json:"host"`
+	ServerName    string          `json:"server_name"`
+	TLS           FlexInt         `json:"tls"` // 0=none, 1=tls, 2=reality
+	TLSSettings   *TLSSettings    `json:"tls_settings"`
+	Flow          string          `json:"flow"` // e.g. "xtls-rprx-vision"
+	Network       string          `json:"network"`
+	PaddingScheme json.RawMessage `json:"padding_scheme"`
+	Obfs          string          `json:"obfs"`
+	ObfsPassword  string          `json:"obfs_password"`
+	UpMbps        FlexInt         `json:"up_mbps"`
+	DownMbps      FlexInt         `json:"down_mbps"`
+	IgnoreCliBW   FlexBool        `json:"ignore_client_bandwidth"`
 
 	Routes     []RouteRule `json:"routes"`
 	BaseConfig BaseConfig  `json:"base_config"`
@@ -211,23 +213,56 @@ type NodeConfigResp struct {
 
 // User models a panel user entry from UniProxy/user.
 type User struct {
-	ID          int     `json:"id"`
+	ID          FlexInt `json:"id"`
 	UUID        string  `json:"uuid"`
 	SpeedLimit  FlexInt `json:"speed_limit"`
 	DeviceLimit FlexInt `json:"device_limit"`
 }
 
+// usersResp uses a pointer slice so a malformed 200 OK `{}` missing the "users" key
+// fails loudly instead of wiping 100% of active users (P2-8).
 type usersResp struct {
-	Users []User `json:"users"`
+	Users *[]User `json:"users"`
+}
+
+// aliveMap tolerates PHP encoding an empty alive table as `[]` or `null` instead of `{}` (P1-4).
+type aliveMap map[int]int
+
+func (am *aliveMap) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" || s == "[]" {
+		*am = make(map[int]int)
+		return nil
+	}
+	var raw map[string]FlexInt
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := make(map[int]int, len(raw))
+	for k, v := range raw {
+		if uid, err := strconv.Atoi(strings.TrimSpace(k)); err == nil {
+			out[uid] = int(v)
+		}
+	}
+	*am = out
+	return nil
 }
 
 type aliveListResp struct {
-	Alive map[string]int `json:"alive"`
+	Alive aliveMap `json:"alive"`
+}
+
+// ReportOutcome distinguishes traffic push success from alive push errors to prevent double-billing (P1-2).
+type ReportOutcome struct {
+	TrafficCommitted bool
+	AliveErr         error
+	Err              error
 }
 
 // Client talks to xiaoV2b / NewV2board / Xboard UniProxy APIs.
 type Client struct {
 	opts       ClientOptions
+	panelHost  string
 	httpClient *http.Client
 
 	mu         sync.Mutex
@@ -236,7 +271,8 @@ type Client struct {
 	useV2      bool
 }
 
-// NewClient constructs a resilient UniProxy HTTP client.
+// NewClient constructs a resilient UniProxy HTTP client that never leaks panel_token in errors
+// and blocks cross-origin redirects (P1-1, P2-8).
 func NewClient(opts ClientOptions) (*Client, error) {
 	opts.PanelURL = strings.TrimRight(strings.TrimSpace(opts.PanelURL), "/")
 	if opts.PanelURL == "" {
@@ -267,8 +303,8 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		},
 	}
 
+	targetHost := parsed.Hostname()
 	if ip := strings.TrimSpace(opts.ResolveIP); ip != "" {
-		targetHost := parsed.Hostname()
 		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			h, p, sErr := net.SplitHostPort(addr)
 			if sErr == nil && strings.EqualFold(h, targetHost) {
@@ -280,19 +316,62 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		transport.DialContext = dialer.DialContext
 	}
 
-	return &Client{
-		opts: opts,
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   opts.HTTPTimeout,
+	httpCli := &http.Client{
+		Transport: transport,
+		Timeout:   opts.HTTPTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Prevent leaking panel_token query param across hosts or HTTPS->HTTP downgrades (P2-8).
+			if len(via) >= 3 {
+				return errors.New("stopped after 3 redirects")
+			}
+			if !strings.EqualFold(req.URL.Hostname(), targetHost) {
+				return errors.New("refusing cross-origin panel redirect")
+			}
+			if strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("refusing HTTPS->HTTP panel redirect downgrade")
+			}
+			return nil
 		},
-		useV2: strings.EqualFold(opts.ReportMode, "v2"),
+	}
+
+	return &Client{
+		opts:       opts,
+		panelHost:  parsed.Host,
+		httpClient: httpCli,
+		useV2:      strings.EqualFold(opts.ReportMode, "v2"),
 	}, nil
 }
 
+// sanitizeHTTPError strips query strings (especially panel_token) from *url.Error so secrets
+// can NEVER leak into journald logs or xnode report output (P1-1).
+func (c *Client) sanitizeHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		safeURL := ue.URL
+		if u, pErr := url.Parse(ue.URL); pErr == nil {
+			u.RawQuery = ""
+			u.User = nil
+			safeURL = u.String()
+		} else if idx := strings.IndexByte(safeURL, '?'); idx >= 0 {
+			safeURL = safeURL[:idx]
+		}
+		return fmt.Errorf("%s %s: %v", ue.Op, safeURL, c.redactToken(ue.Err.Error()))
+	}
+	return errors.New(c.redactToken(err.Error()))
+}
+
+func (c *Client) redactToken(s string) string {
+	if tok := c.opts.Token; tok != "" {
+		s = strings.ReplaceAll(s, tok, "[REDACTED]")
+		s = strings.ReplaceAll(s, url.QueryEscape(tok), "[REDACTED]")
+	}
+	return s
+}
+
 func (c *Client) apiNodeType() string {
-	// UniProxy uses "hysteria" on some V2Board forks and "hysteria2" on Xboard;
-	// keep configured canonical type unless overridden.
 	return c.opts.NodeType
 }
 
@@ -308,7 +387,7 @@ func (c *Client) buildURL(endpoint string) string {
 func (c *Client) FetchConfig(ctx context.Context) (*NodeConfigResp, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL("/api/v1/server/UniProxy/config"), nil)
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	c.mu.Lock()
 	etag := c.configETag
@@ -320,7 +399,7 @@ func (c *Client) FetchConfig(ctx context.Context) (*NodeConfigResp, error) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 
@@ -329,15 +408,15 @@ func (c *Client) FetchConfig(ctx context.Context) (*NodeConfigResp, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("config HTTP %d: %s", resp.StatusCode, snippet(body))
+		return nil, fmt.Errorf("config HTTP %d: %s", resp.StatusCode, c.redactToken(snippet(body)))
 	}
 
 	var out NodeConfigResp
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("decode config json: %w (body=%s)", err, snippet(body))
+		return nil, fmt.Errorf("decode config json: %w (body=%s)", err, c.redactToken(snippet(body)))
 	}
 	if newETag := resp.Header.Get("ETag"); newETag != "" {
 		c.mu.Lock()
@@ -351,7 +430,7 @@ func (c *Client) FetchConfig(ctx context.Context) (*NodeConfigResp, error) {
 func (c *Client) FetchUsers(ctx context.Context) ([]User, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL("/api/v1/server/UniProxy/user"), nil)
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	c.mu.Lock()
 	etag := c.usersETag
@@ -363,7 +442,7 @@ func (c *Client) FetchUsers(ctx context.Context) ([]User, error) {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 
@@ -372,35 +451,38 @@ func (c *Client) FetchUsers(ctx context.Context) ([]User, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("users HTTP %d: %s", resp.StatusCode, snippet(body))
+		return nil, fmt.Errorf("users HTTP %d: %s", resp.StatusCode, c.redactToken(snippet(body)))
 	}
 
 	var out usersResp
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("decode users json: %w (body=%s)", err, snippet(body))
+		return nil, fmt.Errorf("decode users json: %w (body=%s)", err, c.redactToken(snippet(body)))
+	}
+	if out.Users == nil {
+		return nil, fmt.Errorf("users response missing required \"users\" key (body=%s)", c.redactToken(snippet(body)))
 	}
 	if newETag := resp.Header.Get("ETag"); newETag != "" {
 		c.mu.Lock()
 		c.usersETag = newETag
 		c.mu.Unlock()
 	}
-	return out.Users, nil
+	return *out.Users, nil
 }
 
 // FetchAliveList pulls cluster-wide alive IP counts per user ID for global device_limit.
 func (c *Client) FetchAliveList(ctx context.Context) (map[int]int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.buildURL("/api/v1/server/UniProxy/alivelist"), nil)
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
@@ -408,63 +490,77 @@ func (c *Client) FetchAliveList(ctx context.Context) (map[int]int, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, c.sanitizeHTTPError(err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("alivelist HTTP %d: %s", resp.StatusCode, snippet(body))
+		return nil, fmt.Errorf("alivelist HTTP %d: %s", resp.StatusCode, c.redactToken(snippet(body)))
 	}
 	var parsed aliveListResp
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("decode alivelist json: %w", err)
 	}
-	res := make(map[int]int, len(parsed.Alive))
-	for k, v := range parsed.Alive {
-		if uid, err := strconv.Atoi(k); err == nil {
-			res[uid] = v
-		}
+	if parsed.Alive == nil {
+		return make(map[int]int), nil
 	}
-	return res, nil
+	return map[int]int(parsed.Alive), nil
 }
 
-// Report sends traffic deltas and online IPs, auto-falling back from v1 to v2 on 404.
-func (c *Client) Report(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) error {
+// ReportDetailed sends traffic deltas and online IPs while explicitly reporting whether traffic
+// was committed so a subsequent /alive failure NEVER causes double-billing (P1-2).
+func (c *Client) ReportDetailed(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) ReportOutcome {
 	if len(traffic) == 0 && len(alive) == 0 {
-		return nil
+		return ReportOutcome{TrafficCommitted: true}
 	}
 	c.mu.Lock()
 	useV2 := c.useV2
 	c.mu.Unlock()
 
 	if useV2 {
-		return c.reportV2(ctx, traffic, alive)
+		err := c.reportV2(ctx, traffic, alive)
+		return ReportOutcome{TrafficCommitted: err == nil, Err: err}
 	}
 
-	err := c.reportV1(ctx, traffic, alive)
-	if err == nil {
-		return nil
+	out := c.reportV1Detailed(ctx, traffic, alive)
+	if out.Err == nil {
+		return out
 	}
-	if strings.EqualFold(c.opts.ReportMode, "auto") && isNotFoundErr(err) {
+	// Only fall back to v2 if traffic was NOT yet committed and v1 returned 404.
+	if !out.TrafficCommitted && strings.EqualFold(c.opts.ReportMode, "auto") && isNotFoundErr(out.Err) {
 		if v2Err := c.reportV2(ctx, traffic, alive); v2Err == nil {
 			c.mu.Lock()
 			c.useV2 = true
 			c.mu.Unlock()
-			return nil
+			return ReportOutcome{TrafficCommitted: true}
 		} else {
-			return fmt.Errorf("v1 failed (%v) and v2 fallback failed (%w)", err, v2Err)
+			return ReportOutcome{
+				TrafficCommitted: false,
+				Err:              fmt.Errorf("v1 failed (%v) and v2 fallback failed (%w)", out.Err, v2Err),
+			}
 		}
 	}
-	return err
+	return out
 }
 
-func (c *Client) reportV1(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) error {
+// Report preserves backwards compatibility for callers expecting a single error.
+func (c *Client) Report(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) error {
+	out := c.ReportDetailed(ctx, traffic, alive)
+	if out.Err != nil {
+		return out.Err
+	}
+	return out.AliveErr
+}
+
+func (c *Client) reportV1Detailed(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) ReportOutcome {
+	trafficCommitted := len(traffic) == 0
 	if len(traffic) > 0 {
 		payload := make(map[string][2]int64, len(traffic))
 		for uid, td := range traffic {
 			payload[strconv.Itoa(uid)] = td
 		}
 		if err := c.postJSON(ctx, c.buildURL("/api/v1/server/UniProxy/push"), payload); err != nil {
-			return err
+			return ReportOutcome{TrafficCommitted: false, Err: err}
 		}
+		trafficCommitted = true
 	}
 	if len(alive) > 0 {
 		payload := make(map[string][]string, len(alive))
@@ -472,10 +568,11 @@ func (c *Client) reportV1(ctx context.Context, traffic map[int][2]int64, alive m
 			payload[strconv.Itoa(uid)] = ips
 		}
 		if err := c.postJSON(ctx, c.buildURL("/api/v1/server/UniProxy/alive"), payload); err != nil && !isNotFoundErr(err) {
-			return err
+			// Traffic is ALREADY committed on panel; return AliveErr separately so caller does NOT retry traffic!
+			return ReportOutcome{TrafficCommitted: trafficCommitted, AliveErr: err}
 		}
 	}
-	return nil
+	return ReportOutcome{TrafficCommitted: trafficCommitted}
 }
 
 func (c *Client) reportV2(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) error {
@@ -496,8 +593,9 @@ func (c *Client) reportV2(ctx context.Context, traffic map[int][2]int64, alive m
 				if idx := strings.LastIndexByte(ipStr, '_'); idx > 0 {
 					ipStr = ipStr[:idx]
 				}
-				if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip != nil {
-					cleaned = append(cleaned, ip.String())
+				ipStr = strings.TrimSpace(ipStr)
+				if ipStr != "" {
+					cleaned = append(cleaned, ipStr)
 				}
 			}
 			if len(cleaned) > 0 {
@@ -535,19 +633,19 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, payload any) err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return c.sanitizeHTTPError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return c.sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &httpStatusError{code: resp.StatusCode, body: snippet(body)}
+		return &httpStatusError{code: resp.StatusCode, body: c.redactToken(snippet(body))}
 	}
 	return nil
 }

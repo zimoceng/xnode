@@ -34,8 +34,10 @@ log:
 # ------------------------------------------------------------------------------
 # 2. 持久化目录（systemd Unit 通过 StateDirectory=xiaov2b-node 自动赋予写权限）
 # ------------------------------------------------------------------------------
-# 面板宕机 (5xx / Cloudflare 522) 时的本地冷启动快照目录（文件权限 0600，重启秒级自愈）
+# 面板宕机 (5xx / Cloudflare 522) 时的本地冷启动快照目录（文件权限 0600，含 HMAC 完整性校验与未上报流量持久化）
 cache_dir: /var/lib/xiaov2b-node/cache
+# 本地冷启动缓存有效期（超时后拒绝使用陈旧用户快照，避免已封禁用户长期滞留；默认 24h）
+cache_max_age: 24h
 # 自动申请的 Let's Encrypt 证书与账户私钥持久化目录（到期前 30 天后台零停机热续签）
 cert_dir: /var/lib/xiaov2b-node/certs
 
@@ -200,8 +202,8 @@ nodes:
   #   # acme_email: "ops@example.com"  # 可选：接收 Let's Encrypt 到期通知邮箱
   #   # acme_http_listen: ":80"        # 可选：HTTP-01 临时监听地址，默认 :80
   #   # 未授权 HTTPS 主动探测回落：
-  #   #   "builtin"     -> 零 Nginx 内置伪装，自动按 ALPN 响应真实 HTTP/2 或 HTTP/1.1 的 nginx 404 页面
-  #   #   "127.0.0.1:80"-> 透明转发给本机已安装的 Nginx / Caddy 伪装站点
+  #   #   "builtin"     -> 零外部依赖标准 HTTP/2 & HTTP/1.1 404/400 回落（支持 HEAD/Date，不伪造矛盾 Server 头）
+  #   #   "127.0.0.1:80"-> 透明转发给本机已安装的 Nginx / Caddy 伪装站点（带 30s 空闲与 2m 总超时护栏）
   #   fallback_addr: "builtin"
 
   # ----------------------------------------------------------------------------
@@ -246,13 +248,13 @@ nodes:
   #   # port_range_override: ""        # 单节点可选端口段覆盖（多节点展开时禁止填写）
 
   # ----------------------------------------------------------------------------
-  # 【场景 5】Shadowsocks 2022（纯 Go SIP022 aes-128/256-gcm + Salt 抗重放，零额外组件）
+  # 【场景 5】Shadowsocks 2022（纯 Go SIP022/SIP023 AES-128/256-GCM + 鉴权后 Salt 与 UDP 滑窗抗重放）
   # ----------------------------------------------------------------------------
   # - name: "ss2022-main"
   #   panel_url: "https://panel.example.com"
   #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
   #   node_id: "7"
-  #   node_type: "shadowsocks"         # cipher 与 server_key 全自动从面板拉取
+  #   node_type: "shadowsocks"         # 推荐 2022-blake3-aes-256-gcm（cipher 与 server_key 从面板自动拉取）
 
   # ----------------------------------------------------------------------------
   # 【场景 6】Trojan（纯 Go TLS + TCP/UDP Associate + 自动证书 + 伪装回落）

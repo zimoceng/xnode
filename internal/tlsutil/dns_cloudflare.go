@@ -25,10 +25,12 @@ type DNSProvider interface {
 // Supports:
 //   - Scoped API Token: CF_DNS_API_TOKEN (or CLOUDFLARE_DNS_API_TOKEN / CF_Token)
 //   - Legacy Global Key: CF_API_EMAIL + CF_API_KEY (or CLOUDFLARE_EMAIL + CLOUDFLARE_API_KEY)
+//   - Optional explicit Zone ID: CF_ZONE_ID (skips zone discovery for least-privilege single-zone tokens!)
 type CloudflareDNS struct {
 	apiToken string
 	email    string
 	apiKey   string
+	zoneID   string
 	baseURL  string // defaults to https://api.cloudflare.com/client/v4 (overridable for tests)
 	client   *http.Client
 }
@@ -51,7 +53,6 @@ func NewCloudflareDNS(env map[string]string, baseURL string) (*CloudflareDNS, er
 				if v := strings.TrimSpace(env[k]); v != "" {
 					return v
 				}
-				// Also match case-insensitively inside YAML dns_env map
 				for ek, ev := range env {
 					if strings.EqualFold(ek, k) && strings.TrimSpace(ev) != "" {
 						return strings.TrimSpace(ev)
@@ -68,6 +69,7 @@ func NewCloudflareDNS(env map[string]string, baseURL string) (*CloudflareDNS, er
 	token := get("CF_DNS_API_TOKEN", "CLOUDFLARE_DNS_API_TOKEN", "CF_API_TOKEN", "CF_Token")
 	email := get("CF_API_EMAIL", "CLOUDFLARE_EMAIL", "CF_Email")
 	apiKey := get("CF_API_KEY", "CLOUDFLARE_API_KEY", "CF_Key")
+	zoneID := get("CF_ZONE_ID", "CLOUDFLARE_ZONE_ID")
 
 	if token == "" && (email == "" || apiKey == "") {
 		return nil, errors.New("cloudflare dns_provider requires CF_DNS_API_TOKEN (or CF_API_EMAIL + CF_API_KEY) in dns_env or environment")
@@ -79,6 +81,7 @@ func NewCloudflareDNS(env map[string]string, baseURL string) (*CloudflareDNS, er
 		apiToken: token,
 		email:    email,
 		apiKey:   apiKey,
+		zoneID:   zoneID,
 		baseURL:  strings.TrimRight(baseURL, "/"),
 		client:   &http.Client{Timeout: 20 * time.Second},
 	}, nil
@@ -88,9 +91,13 @@ func (c *CloudflareDNS) Name() string { return "cloudflare" }
 
 func (c *CloudflareDNS) Present(ctx context.Context, fqdn, value string) (func(context.Context) error, error) {
 	cleanName := strings.TrimSuffix(strings.TrimSpace(fqdn), ".")
-	zoneID, err := c.findZoneID(ctx, cleanName)
-	if err != nil {
-		return nil, fmt.Errorf("cloudflare find zone for %q: %w", cleanName, err)
+	zoneID := c.zoneID
+	if zoneID == "" {
+		var err error
+		zoneID, err = c.findZoneID(ctx, cleanName)
+		if err != nil {
+			return nil, fmt.Errorf("cloudflare find zone for %q: %w", cleanName, err)
+		}
 	}
 
 	recBody := map[string]any{
@@ -126,13 +133,16 @@ func (c *CloudflareDNS) Present(ctx context.Context, fqdn, value string) (func(c
 	return cleanup, nil
 }
 
-// findZoneID walks up domain labels (a.b.example.com -> b.example.com -> example.com)
-// to locate the active Cloudflare Zone ID.
+// findZoneID walks up domain labels skipping leading _acme-challenge and continuing past
+// HTTP 400/403/404 responses (common with scoped single-zone Cloudflare API tokens, P1-9).
 func (c *CloudflareDNS) findZoneID(ctx context.Context, fqdn string) (string, error) {
-	labels := strings.Split(strings.TrimSuffix(fqdn, "."), ".")
+	clean := strings.TrimSuffix(strings.TrimSpace(fqdn), ".")
+	clean = strings.TrimPrefix(clean, "_acme-challenge.")
+	labels := strings.Split(clean, ".")
 	if len(labels) < 2 {
 		return "", fmt.Errorf("invalid domain %q", fqdn)
 	}
+	var lastErr error
 	for i := 0; i <= len(labels)-2; i++ {
 		candidate := strings.Join(labels[i:], ".")
 		var resp struct {
@@ -143,14 +153,32 @@ func (c *CloudflareDNS) findZoneID(ctx context.Context, fqdn string) (string, er
 			} `json:"result"`
 		}
 		endpoint := "/zones?name=" + url.QueryEscape(candidate) + "&status=active"
-		if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp); err != nil {
+		err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &resp)
+		if err != nil {
+			var he *cfHTTPError
+			if errors.As(err, &he) && (he.code == http.StatusBadRequest || he.code == http.StatusForbidden || he.code == http.StatusNotFound) {
+				lastErr = err
+				continue
+			}
 			return "", err
 		}
 		if resp.Success && len(resp.Result) > 0 && resp.Result[0].ID != "" {
 			return resp.Result[0].ID, nil
 		}
 	}
+	if lastErr != nil {
+		return "", fmt.Errorf("no active Cloudflare zone matched %q (last error: %w)", fqdn, lastErr)
+	}
 	return "", fmt.Errorf("no active Cloudflare zone matched %q", fqdn)
+}
+
+type cfHTTPError struct {
+	code int
+	body string
+}
+
+func (e *cfHTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.code, e.body)
 }
 
 func (c *CloudflareDNS) doJSON(ctx context.Context, method, path string, reqPayload any, out any) error {
@@ -184,7 +212,7 @@ func (c *CloudflareDNS) doJSON(ctx context.Context, method, path string, reqPayl
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return &cfHTTPError{code: resp.StatusCode, body: strings.TrimSpace(string(data))}
 	}
 	if out != nil && len(data) > 0 {
 		return json.Unmarshal(data, out)

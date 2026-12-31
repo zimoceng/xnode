@@ -1,7 +1,12 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,14 +18,15 @@ import (
 
 // Config is the root configuration for xiaov2b-node.
 type Config struct {
-	Log       LogConfig        `yaml:"log"`
-	Runtime   RuntimeConfig    `yaml:"runtime"`
-	CacheDir  string           `yaml:"cache_dir"` // persistent panel snapshot dir for outage cold-start
-	CertDir   string           `yaml:"cert_dir"`  // persistent ACME cert storage dir (default /var/lib/xiaov2b-node/certs)
-	DNS       DNSConfig        `yaml:"dns"`
-	Audit     AuditConfig      `yaml:"audit"`
-	Outbounds []OutboundConfig `yaml:"outbounds"`
-	Nodes     []NodeConfig     `yaml:"nodes"`
+	Log         LogConfig        `yaml:"log"`
+	Runtime     RuntimeConfig    `yaml:"runtime"`
+	CacheDir    string           `yaml:"cache_dir"`     // persistent panel snapshot dir for outage cold-start
+	CacheMaxAge string           `yaml:"cache_max_age"` // max age of offline cache snapshot before refusing boot (default "24h")
+	CertDir     string           `yaml:"cert_dir"`      // persistent ACME cert storage dir (default /var/lib/xiaov2b-node/certs)
+	DNS         DNSConfig        `yaml:"dns"`
+	Audit       AuditConfig      `yaml:"audit"`
+	Outbounds   []OutboundConfig `yaml:"outbounds"`
+	Nodes       []NodeConfig     `yaml:"nodes"`
 }
 
 // LogConfig controls structured logging and flood protection.
@@ -213,14 +219,15 @@ func (l *NodeIDList) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type rawConfig struct {
-	Log       LogConfig        `yaml:"log"`
-	Runtime   RuntimeConfig    `yaml:"runtime"`
-	CacheDir  string           `yaml:"cache_dir"`
-	CertDir   string           `yaml:"cert_dir"`
-	DNS       DNSConfig        `yaml:"dns"`
-	Audit     AuditConfig      `yaml:"audit"`
-	Outbounds []OutboundConfig `yaml:"outbounds"`
-	Nodes     []rawNodeConfig  `yaml:"nodes"`
+	Log         LogConfig        `yaml:"log"`
+	Runtime     RuntimeConfig    `yaml:"runtime"`
+	CacheDir    string           `yaml:"cache_dir"`
+	CacheMaxAge string           `yaml:"cache_max_age"`
+	CertDir     string           `yaml:"cert_dir"`
+	DNS         DNSConfig        `yaml:"dns"`
+	Audit       AuditConfig      `yaml:"audit"`
+	Outbounds   []OutboundConfig `yaml:"outbounds"`
+	Nodes       []rawNodeConfig  `yaml:"nodes"`
 }
 
 type rawNodeConfig struct {
@@ -364,9 +371,14 @@ func (c *Config) UnmarshalYAML(value *yaml.Node) error {
 	if err := value.Decode(&rc); err != nil {
 		return err
 	}
+	return c.fromRaw(&rc)
+}
+
+func (c *Config) fromRaw(rc *rawConfig) error {
 	c.Log = rc.Log
 	c.Runtime = rc.Runtime
 	c.CacheDir = rc.CacheDir
+	c.CacheMaxAge = rc.CacheMaxAge
 	c.CertDir = rc.CertDir
 	c.DNS = rc.DNS
 	c.Audit = rc.Audit
@@ -391,16 +403,66 @@ func Load(path string) (*Config, error) {
 	return Parse(raw)
 }
 
-// Parse unmarshals and validates YAML bytes.
+// Parse unmarshals (rejecting unknown YAML keys) and validates YAML bytes.
 func Parse(raw []byte) (*Config, error) {
-	var cfg Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	var rc rawConfig
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&rc); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse yaml: %w", err)
+	}
+	var cfg Config
+	if err := cfg.fromRaw(&rc); err != nil {
+		return nil, err
 	}
 	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// ParseMemoryLimitBytes parses human-readable memory limit strings (e.g. "512MiB", "1gib", "256m")
+// case-insensitively into positive byte counts.
+func ParseMemoryLimitBytes(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty memory limit")
+	}
+	low := strings.ToLower(s)
+	type unit struct {
+		suffix string
+		mult   int64
+	}
+	units := []unit{
+		{"gib", 1 << 30},
+		{"mib", 1 << 20},
+		{"kib", 1 << 10},
+		{"gb", 1000 * 1000 * 1000},
+		{"mb", 1000 * 1000},
+		{"kb", 1000},
+		{"g", 1 << 30},
+		{"m", 1 << 20},
+		{"k", 1 << 10},
+		{"b", 1},
+	}
+	for _, u := range units {
+		if strings.HasSuffix(low, u.suffix) {
+			numStr := strings.TrimSpace(low[:len(low)-len(u.suffix)])
+			v, err := strconv.ParseInt(numStr, 10, 64)
+			if err != nil || v <= 0 {
+				return 0, fmt.Errorf("invalid memory limit %q", s)
+			}
+			if v > (1<<62)/u.mult {
+				return 0, fmt.Errorf("memory limit %q overflows int64", s)
+			}
+			return v * u.mult, nil
+		}
+	}
+	v, err := strconv.ParseInt(low, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("invalid memory limit %q", s)
+	}
+	return v, nil
 }
 
 // NormalizeNodeType maps protocol aliases to canonical UniProxy node_type names.
@@ -437,10 +499,21 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	if c.Log.Format == "" {
 		c.Log.Format = "text"
 	}
+	c.Log.Format = strings.ToLower(strings.TrimSpace(c.Log.Format))
+	switch c.Log.Format {
+	case "text", "json":
+	default:
+		return fmt.Errorf("invalid log.format %q (must be text or json)", c.Log.Format)
+	}
 	if c.Log.RateLimitPerSec <= 0 {
 		c.Log.RateLimitPerSec = 20
 	}
 
+	if strings.TrimSpace(c.Runtime.GOMEMLIMIT) != "" {
+		if _, err := ParseMemoryLimitBytes(c.Runtime.GOMEMLIMIT); err != nil {
+			return fmt.Errorf("invalid runtime.gomemlimit: %w", err)
+		}
+	}
 	if c.Runtime.MaxConns <= 0 {
 		c.Runtime.MaxConns = 8192
 	}
@@ -453,8 +526,8 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	if c.Runtime.HandshakeTimeout == "" {
 		c.Runtime.HandshakeTimeout = "10s"
 	}
-	if _, err := time.ParseDuration(c.Runtime.HandshakeTimeout); err != nil {
-		return fmt.Errorf("invalid runtime.handshake_timeout %q: %w", c.Runtime.HandshakeTimeout, err)
+	if hsDur, err := time.ParseDuration(c.Runtime.HandshakeTimeout); err != nil || hsDur <= 0 {
+		return fmt.Errorf("invalid runtime.handshake_timeout %q: must be a positive duration", c.Runtime.HandshakeTimeout)
 	}
 	if c.Runtime.PprofListen != "" {
 		host := strings.TrimSpace(c.Runtime.PprofListen)
@@ -463,8 +536,23 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		}
 	}
 
+	if c.CacheMaxAge == "" {
+		c.CacheMaxAge = "24h"
+	}
+	if c.CacheMaxAge != "0" && c.CacheMaxAge != "0s" {
+		if d, err := time.ParseDuration(c.CacheMaxAge); err != nil || d < 0 {
+			return fmt.Errorf("invalid cache_max_age %q: must be a non-negative duration", c.CacheMaxAge)
+		}
+	}
+
 	if c.DNS.Strategy == "" {
 		c.DNS.Strategy = "prefer_ipv4"
+	}
+	c.DNS.Strategy = strings.ToLower(strings.TrimSpace(c.DNS.Strategy))
+	switch c.DNS.Strategy {
+	case "ipv4_only", "prefer_ipv4", "prefer_ipv6", "system":
+	default:
+		return fmt.Errorf("invalid dns.strategy %q (must be ipv4_only, prefer_ipv4, prefer_ipv6, or system)", c.DNS.Strategy)
 	}
 	if c.DNS.MinTTL == "" {
 		c.DNS.MinTTL = "15s"
@@ -478,15 +566,24 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	if c.DNS.Timeout == "" {
 		c.DNS.Timeout = "4s"
 	}
+	parsedDNS := make(map[string]time.Duration, 4)
 	for name, val := range map[string]string{
 		"dns.min_ttl":      c.DNS.MinTTL,
 		"dns.max_ttl":      c.DNS.MaxTTL,
 		"dns.negative_ttl": c.DNS.NegativeTTL,
 		"dns.timeout":      c.DNS.Timeout,
 	} {
-		if _, err := time.ParseDuration(val); err != nil {
-			return fmt.Errorf("invalid %s %q: %w", name, val, err)
+		d, err := time.ParseDuration(val)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid %s %q: must be a non-negative duration", name, val)
 		}
+		parsedDNS[name] = d
+	}
+	if parsedDNS["dns.timeout"] <= 0 {
+		return fmt.Errorf("invalid dns.timeout %q: must be > 0", c.DNS.Timeout)
+	}
+	if parsedDNS["dns.max_ttl"] > 0 && parsedDNS["dns.min_ttl"] > parsedDNS["dns.max_ttl"] {
+		return fmt.Errorf("dns.min_ttl (%s) cannot exceed dns.max_ttl (%s)", c.DNS.MinTTL, c.DNS.MaxTTL)
 	}
 	for i := range c.DNS.UnlockRules {
 		r := &c.DNS.UnlockRules[i]
@@ -497,8 +594,34 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		if !strings.Contains(r.DNS, ":") {
 			r.DNS += ":53"
 		}
+		if _, _, err := net.SplitHostPort(r.DNS); err != nil {
+			return fmt.Errorf("dns.unlock_rules[%d].dns %q invalid: %w", i, r.DNS, err)
+		}
+		if r.Strategy != "" {
+			r.Strategy = strings.ToLower(strings.TrimSpace(r.Strategy))
+			switch r.Strategy {
+			case "ipv4_only", "prefer_ipv4", "prefer_ipv6", "system":
+			default:
+				return fmt.Errorf("dns.unlock_rules[%d].strategy %q invalid", i, r.Strategy)
+			}
+		}
 		if r.Name == "" {
 			r.Name = fmt.Sprintf("unlock-%d", i+1)
+		}
+	}
+
+	for i := range c.Outbounds {
+		o := &c.Outbounds[i]
+		o.Type = strings.ToLower(strings.TrimSpace(o.Type))
+		if o.Type == "" {
+			o.Type = "socks5"
+		}
+		if o.Type != "socks5" {
+			return fmt.Errorf("outbounds[%d].type %q unsupported (supported: socks5)", i, o.Type)
+		}
+		o.Address = strings.TrimSpace(o.Address)
+		if _, _, err := net.SplitHostPort(o.Address); err != nil {
+			return fmt.Errorf("outbounds[%d].address %q must be host:port: %w", i, o.Address, err)
 		}
 	}
 
@@ -541,11 +664,21 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		if n.PanelURL == "" {
 			return fmt.Errorf("nodes[%d].panel_url is required", i)
 		}
+		parsedURL, err := url.Parse(n.PanelURL)
+		if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+			return fmt.Errorf("nodes[%d].panel_url %q must be a valid http(s):// URL with host", i, n.PanelURL)
+		}
 		if n.PanelToken == "" {
 			return fmt.Errorf("nodes[%d].panel_token is required", i)
 		}
 		if n.NodeID <= 0 {
 			return fmt.Errorf("nodes[%d].node_id must be > 0", i)
+		}
+		if n.PortOverride < 0 || n.PortOverride > 65535 {
+			return fmt.Errorf("nodes[%d].port_override %d out of range [0, 65535]", i, n.PortOverride)
+		}
+		if n.PullInterval < 0 || n.PushInterval < 0 {
+			return fmt.Errorf("nodes[%d]: pull_interval and push_interval must be >= 0", i)
 		}
 		if n.NodeType == "" {
 			return fmt.Errorf("nodes[%d].node_type is required", i)
@@ -584,15 +717,15 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			n.TCPIdleTimeout = "5m"
 		}
 		if n.TCPIdleTimeout != "0" && n.TCPIdleTimeout != "0s" {
-			if _, err := time.ParseDuration(n.TCPIdleTimeout); err != nil {
-				return fmt.Errorf("nodes[%d].tcp_idle_timeout invalid: %w", i, err)
+			if d, err := time.ParseDuration(n.TCPIdleTimeout); err != nil || d < 0 {
+				return fmt.Errorf("nodes[%d].tcp_idle_timeout %q invalid: must be a non-negative duration", i, n.TCPIdleTimeout)
 			}
 		}
 		if n.UDPIdleTimeout == "" {
 			n.UDPIdleTimeout = "2m"
 		}
-		if _, err := time.ParseDuration(n.UDPIdleTimeout); err != nil {
-			return fmt.Errorf("nodes[%d].udp_idle_timeout invalid: %w", i, err)
+		if d, err := time.ParseDuration(n.UDPIdleTimeout); err != nil || d <= 0 {
+			return fmt.Errorf("nodes[%d].udp_idle_timeout %q invalid: must be a positive duration", i, n.UDPIdleTimeout)
 		}
 		if n.BlockPrivateIP == nil {
 			v := *c.Audit.BlockPrivateIP

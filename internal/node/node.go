@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xiaov2b-node/internal/audit"
@@ -27,14 +28,17 @@ import (
 
 // SharedDeps holds process-wide shared read/routing infrastructure shared across nodes.
 type SharedDeps struct {
-	Runtime          config.RuntimeConfig
-	CacheDir         string
-	CertDir          string
-	DNS              *dns.Router
-	GlobalAuditMatch *audit.DomainMatcher
-	ChainRouter      *outbound.ChainRouter
-	Sniff            bool
-	Logger           *slog.Logger
+	Runtime           config.RuntimeConfig
+	CacheDir          string
+	CacheMaxAge       time.Duration
+	CertDir           string
+	DNS               *dns.Router
+	GlobalAuditMatch  *audit.DomainMatcher
+	ChainRouter       *outbound.ChainRouter
+	GlobalActiveConns *atomic.Int64 // shared process-wide active connection counter
+	PreAuthSem        chan struct{} // shared process-wide pre-auth/fallback semaphore
+	Sniff             bool
+	Logger            *slog.Logger
 }
 
 // Node orchestrates a single isolated UniProxy node_id with cold-start disk cache,
@@ -50,6 +54,7 @@ type Node struct {
 	dialer      *outbound.Dialer
 
 	mu           sync.Mutex
+	reportMu     sync.Mutex
 	srv          protocol.Server
 	lastCfg      *panel.NodeConfigResp
 	lastUsers    []panel.User
@@ -95,6 +100,7 @@ func New(nc config.NodeConfig, shared SharedDeps) (*Node, error) {
 		MaxConns:              shared.Runtime.MaxConns,
 		MaxConnsPerUser:       shared.Runtime.MaxConnsPerUser,
 		MaxUDPSessionsPerUser: shared.Runtime.MaxUDPSessionsPerUser,
+		GlobalActiveConns:     shared.GlobalActiveConns,
 	})
 	dialer := &outbound.Dialer{
 		DNS:         shared.DNS,
@@ -111,12 +117,17 @@ func New(nc config.NodeConfig, shared SharedDeps) (*Node, error) {
 		logger = slog.Default()
 	}
 
+	cacheMaxAge := shared.CacheMaxAge
+	if cacheMaxAge == 0 {
+		cacheMaxAge = 24 * time.Hour
+	}
+
 	return &Node{
 		cfg:          nc,
 		shared:       shared,
 		logger:       logger.With("node", nc.Name, "protocol", nc.NodeType, "node_id", nc.NodeID),
 		panelClient:  pc,
-		cache:        panel.NewSnapshotStore(shared.CacheDir, nc.PanelURL, nc.NodeType, nc.NodeID),
+		cache:        panel.NewSnapshotStore(shared.CacheDir, nc.PanelURL, nc.NodeType, nc.NodeID, nc.PanelToken, cacheMaxAge),
 		limiter:      lim,
 		ipFilter:     ipFilter,
 		dialer:       dialer,
@@ -151,7 +162,22 @@ func (n *Node) ListenSummary() string {
 // starts the selected protocol Server, and launches sync/report background loops.
 func (n *Node) Start(parentCtx context.Context) error {
 	ctx, cancel := context.WithCancel(parentCtx)
+	n.mu.Lock()
 	n.cancel = cancel
+	n.mu.Unlock()
+
+	// Recover any unpushed traffic delta persisted before a crash/restart during a panel outage.
+	if savedPending, pErr := n.cache.LoadPendingTraffic(); pErr == nil && len(savedPending) > 0 {
+		n.mu.Lock()
+		for uid, td := range savedPending {
+			prev := n.pendingPush[uid]
+			n.pendingPush[uid] = [2]int64{prev[0] + td[0], prev[1] + td[1]}
+		}
+		n.mu.Unlock()
+		n.logger.Info("recovered pending traffic delta from disk", "users", len(savedPending))
+	} else if pErr != nil {
+		n.logger.Warn("load pending traffic delta failed", "err", pErr)
+	}
 
 	nodeCfg, users, fromCache, err := n.loadInitialState(ctx)
 	if err != nil {
@@ -175,6 +201,7 @@ func (n *Node) Start(parentCtx context.Context) error {
 		PanelConfig:      nodeCfg,
 		Limiter:          n.limiter,
 		Dialer:           n.dialer,
+		PreAuthSem:       n.shared.PreAuthSem,
 		CertDir:          n.shared.CertDir,
 		Logger:           n.logger,
 		HandshakeTimeout: config.ParseDurationDefault(n.shared.Runtime.HandshakeTimeout, 10*time.Second),
@@ -212,29 +239,35 @@ func (n *Node) Start(parentCtx context.Context) error {
 	return nil
 }
 
-// Stop closes active streams so in-flight accounting commits cleanly, shuts down the protocol server,
-// and performs a final zero-loss traffic flush to the panel.
+// Stop stops accepting new connections first, closes active streams so final bytes commit cleanly,
+// waits for any in-flight report to finish without mid-flight cancellation, and performs one final flush.
 func (n *Node) Stop() {
 	n.stopOnce.Do(func() {
-		if n.cancel != nil {
-			n.cancel()
-		}
-		n.limiter.CloseAll()
-
 		n.mu.Lock()
 		srv := n.srv
+		cancel := n.cancel
 		n.mu.Unlock()
+
+		// 1. Stop listener first so no new connections arrive while draining.
 		if srv != nil {
 			_ = srv.Close()
 		}
-		n.wg.Wait()
+		// 2. Close active streams so goroutines unwind and record final bytes.
+		n.limiter.CloseAll()
 
-		// Wait briefly for unwinding connection goroutines to commit final bytes and call handle.Release().
+		// 3. Wait briefly for unwinding connection goroutines to commit final bytes and call handle.Release().
 		deadline := time.Now().Add(500 * time.Millisecond)
 		for n.limiter.ActiveConnCount() > 0 && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
 
+		// 4. Signal background loops to stop and wait for any in-flight flushReport to finish cleanly.
+		if cancel != nil {
+			cancel()
+		}
+		n.wg.Wait()
+
+		// 5. Final zero-loss flush of remaining traffic delta.
 		flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		n.flushReport(flushCtx)
 		flushCancel()
@@ -242,7 +275,8 @@ func (n *Node) Stop() {
 	})
 }
 
-// ApplyUsersHot atomically updates protocol & limiter user tables with zero socket restart.
+// ApplyUsersHot atomically updates limiter FIRST (so Hysteria2 TrafficLogger immediately detects
+// evicted users and terminates QUIC sessions), then updates protocol server user maps.
 func (n *Node) ApplyUsersHot(users []panel.User) (added, removed, updated int, elapsed time.Duration) {
 	start := time.Now()
 	n.mu.Lock()
@@ -251,13 +285,15 @@ func (n *Node) ApplyUsersHot(users []panel.User) (added, removed, updated int, e
 	lastCfg := n.lastCfg
 	n.mu.Unlock()
 
+	added, removed, updated = n.limiter.SyncUsers(toUserSpecs(users))
 	if srv != nil {
 		_ = srv.UpdateUsers(users)
 	}
-	added, removed, updated = n.limiter.SyncUsers(toUserSpecs(users))
 
 	if lastCfg != nil {
-		_ = n.cache.Save(lastCfg, users)
+		if err := n.cache.Save(lastCfg, users); err != nil {
+			n.logger.Warn("save user snapshot cache failed", "err", err)
+		}
 	}
 	return added, removed, updated, time.Since(start)
 }
@@ -282,12 +318,13 @@ func buildProtocolServer(nodeType string, deps protocol.Deps) (protocol.Server, 
 }
 
 // applyPanelRoutes merges panel-pushed UniProxy block routes alongside global config audit rules.
+// Uses NewDomainMatcherLenient so one unsupported PCRE regex never voids valid block rules!
 func (n *Node) applyPanelRoutes(routes []panel.RouteRule) {
 	if len(routes) == 0 {
 		n.dialer.SetPanelAuditDomain(nil)
 		return
 	}
-	var blockSuffixes, blockRegex []string
+	var blockDomains, blockSuffixes, blockKeywords, blockRegex []string
 	for _, r := range routes {
 		if !strings.EqualFold(strings.TrimSpace(r.Action), "block") {
 			continue
@@ -297,27 +334,44 @@ func (n *Node) applyPanelRoutes(routes []panel.RouteRule) {
 			if m == "" {
 				continue
 			}
-			if strings.HasPrefix(strings.ToLower(m), "regexp:") {
-				blockRegex = append(blockRegex, m[7:])
-			} else {
+			low := strings.ToLower(m)
+			switch {
+			case strings.HasPrefix(low, "regexp:"):
+				blockRegex = append(blockRegex, strings.TrimSpace(m[7:]))
+			case strings.HasPrefix(low, "full:"):
+				blockDomains = append(blockDomains, strings.TrimSpace(m[5:]))
+			case strings.HasPrefix(low, "domain:"):
+				blockSuffixes = append(blockSuffixes, strings.TrimPrefix(strings.TrimSpace(m[7:]), "*."))
+			case strings.HasPrefix(low, "keyword:"):
+				blockKeywords = append(blockKeywords, strings.TrimSpace(m[8:]))
+			default:
 				blockSuffixes = append(blockSuffixes, strings.TrimPrefix(m, "*."))
 			}
 		}
 	}
-	if len(blockSuffixes) == 0 && len(blockRegex) == 0 {
+	if len(blockDomains) == 0 && len(blockSuffixes) == 0 && len(blockKeywords) == 0 && len(blockRegex) == 0 {
 		n.dialer.SetPanelAuditDomain(nil)
 		return
 	}
-	m, err := audit.NewDomainMatcher([]audit.RuleSpec{
-		{GroupID: 1, Name: "panel-block", Suffixes: blockSuffixes, Regexes: blockRegex},
+	m, warnErr := audit.NewDomainMatcherLenient([]audit.RuleSpec{
+		{
+			GroupID:  1,
+			Name:     "panel-block",
+			Domains:  blockDomains,
+			Suffixes: blockSuffixes,
+			Keywords: blockKeywords,
+			Regexes:  blockRegex,
+		},
 	}, n.logger)
-	if err == nil {
-		n.dialer.SetPanelAuditDomain(m)
+	if warnErr != nil {
+		n.logger.Warn("panel route rule warning (valid rules still active)", "err", warnErr)
 	}
+	n.dialer.SetPanelAuditDomain(m)
 }
 
 // loadInitialState tries the panel with short exponential backoff+jitter; if a local disk
 // snapshot exists and panel fails, cold-starts immediately from cache so outages never block boot!
+// Caches fetchedCfg across retries so a subsequent FetchUsers retry NEVER deadlocks on HTTP 304!
 func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []panel.User, bool, error) {
 	cachedSnap, cacheErr := n.cache.Load()
 	hasCache := cacheErr == nil && cachedSnap != nil && cachedSnap.Config != nil
@@ -327,13 +381,21 @@ func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []p
 		maxFastAttempts = 0 // retry until panel reachable or context cancelled
 	}
 
+	var fetchedCfg *panel.NodeConfigResp
 	backoff := 500 * time.Millisecond
 	for attempt := 1; ; attempt++ {
-		nodeCfg, cErr := n.panelClient.FetchConfig(ctx)
-		if cErr == nil {
+		var cErr error
+		if fetchedCfg == nil {
+			var cfg *panel.NodeConfigResp
+			cfg, cErr = n.panelClient.FetchConfig(ctx)
+			if cErr == nil && cfg != nil {
+				fetchedCfg = cfg
+			}
+		}
+		if cErr == nil && fetchedCfg != nil {
 			users, uErr := n.panelClient.FetchUsers(ctx)
 			if uErr == nil {
-				return nodeCfg, users, false, nil
+				return fetchedCfg, users, false, nil
 			}
 			cErr = uErr
 		}
@@ -407,7 +469,9 @@ func (n *Node) syncOnce(ctx context.Context) {
 			}
 		}
 		n.applyPanelRoutes(nodeCfg.Routes)
-		_ = n.cache.Save(nodeCfg, usersCopy)
+		if sErr := n.cache.Save(nodeCfg, usersCopy); sErr != nil {
+			n.logger.Warn("save config snapshot cache failed", "err", sErr)
+		}
 	}
 }
 
@@ -421,12 +485,18 @@ func (n *Node) reportLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n.flushReport(ctx)
+			// Use an independent short timeout so shutdown never aborts an in-flight /push mid-HTTP-response!
+			pushCtx, pushCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			n.flushReport(pushCtx)
+			pushCancel()
 		}
 	}
 }
 
 func (n *Node) flushReport(ctx context.Context) {
+	n.reportMu.Lock()
+	defer n.reportMu.Unlock()
+
 	drained := n.limiter.DrainTraffic()
 	alive, onlineUsers := n.limiter.SnapshotAlive(n.cfg.NodeID)
 
@@ -445,19 +515,36 @@ func (n *Node) flushReport(ctx context.Context) {
 		return
 	}
 
-	if err := n.panelClient.Report(ctx, merged, alive); err != nil {
+	outcome := n.panelClient.ReportDetailed(ctx, merged, alive)
+	if !outcome.TrafficCommitted && len(merged) > 0 {
 		if ctx.Err() == nil {
-			n.logger.Warn("push report failed (retaining traffic delta for retry)", "err", err, "users_with_traffic", len(merged))
+			n.logger.Warn("push traffic failed (retaining delta on disk for retry)",
+				"err", outcome.Err,
+				"users_with_traffic", len(merged))
 		}
 		n.mu.Lock()
 		n.pendingPush = merged
 		n.mu.Unlock()
+		if sErr := n.cache.SavePendingTraffic(merged); sErr != nil {
+			n.logger.Warn("persist pending traffic delta failed", "err", sErr)
+		}
 		return
 	}
 
+	// Traffic was committed by panel (or there was no traffic delta): NEVER re-bill it even if /alive failed!
 	n.mu.Lock()
 	n.pendingPush = make(map[int][2]int64)
 	n.mu.Unlock()
+	if len(merged) > 0 {
+		_ = n.cache.SavePendingTraffic(nil)
+	}
+
+	if outcome.AliveErr != nil && ctx.Err() == nil {
+		n.logger.Warn("push alive failed (traffic already committed safely)", "err", outcome.AliveErr)
+	} else if outcome.Err != nil && ctx.Err() == nil {
+		n.logger.Warn("push report returned warning", "err", outcome.Err)
+		return
+	}
 
 	n.logger.Info("report pushed",
 		"traffic_users", len(merged),
@@ -493,7 +580,7 @@ func toUserSpecs(users []panel.User) []limiter.UserSpec {
 			continue
 		}
 		specs = append(specs, limiter.UserSpec{
-			ID:             u.ID,
+			ID:             int(u.ID),
 			UUID:           uuid,
 			SpeedLimitMbps: int64(u.SpeedLimit),
 			DeviceLimit:    int(u.DeviceLimit),

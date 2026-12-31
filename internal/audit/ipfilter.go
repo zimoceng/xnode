@@ -1,113 +1,182 @@
 package audit
 
 import (
-	"bytes"
 	"net"
+	"net/netip"
 	"strings"
 )
 
-// IPFilter enforces post-DNS SSRF / bogon IP blocking covering all RFC reserved ranges
-// (including IPv4-mapped IPv6 bypass defense).
+// Full IANA bogon, private, loopback, link-local, multicast, CGNAT, and IPv6 transition prefixes (P1-11).
+var defaultBogonPrefixes = mustParsePrefixes([]string{
+	// IPv4 reserved / private / loopback / CGNAT / benchmarking / multicast / future
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.0.2.0/24",
+	"192.88.99.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"198.51.100.0/24",
+	"203.0.113.0/24",
+	"224.0.0.0/4",
+	"240.0.0.0/4",
+	// IPv6 unspecified / loopback / IPv4-compat / SIIT / NAT64 / discard / Teredo / doc / 6to4 / ULA / link-local / site-local / multicast
+	"::/128",
+	"::1/128",
+	"::/96",
+	"::ffff:0:0/96",
+	"::ffff:0:0:0/96",
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
+	"100::/64",
+	"2001::/32",
+	"2001:db8::/32",
+	"2002::/16",
+	"fc00::/7",
+	"fe80::/10",
+	"fec0::/10",
+	"ff00::/8",
+})
+
+func mustParsePrefixes(cidrs []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		out = append(out, netip.MustParsePrefix(c))
+	}
+	return out
+}
+
+// IPFilter provides post-DNS SSRF and bogon protection using net/netip.
 type IPFilter struct {
 	BlockPrivate  bool
-	AllowLoopback bool // strictly for unit/integration tests
-	blockedNets   []*net.IPNet
+	AllowLoopback bool // strictly for unit/integration tests; always false in production
+	ExtraBlocked  []netip.Prefix
 }
 
-var defaultBogonCIDRs = []string{
-	"0.0.0.0/8",          // RFC 1122 "this network"
-	"10.0.0.0/8",         // RFC 1918 private
-	"100.64.0.0/10",      // RFC 6598 CGNAT
-	"127.0.0.0/8",        // Loopback
-	"169.254.0.0/16",     // Link-local & cloud metadata (AWS/GCP/Azure/Alibaba)
-	"172.16.0.0/12",      // RFC 1918 private
-	"192.0.0.0/24",       // IETF protocol assignments
-	"192.168.0.0/16",     // RFC 1918 private
-	"198.18.0.0/15",      // RFC 2544 benchmark / Clash fake-ip range
-	"224.0.0.0/4",        // Multicast
-	"240.0.0.0/4",        // Reserved / broadcast
-	"::1/128",            // IPv6 loopback
-	"::/128",             // IPv6 unspecified
-	"fc00::/7",           // IPv6 unique local (ULA)
-	"fe80::/10",          // IPv6 link-local
-	"ff00::/8",           // IPv6 multicast
-	"64:ff9b::/96",       // NAT64 well-known prefix (anti-bypass)
-	"100::/64",           // Discard-only prefix
-}
-
-// NewIPFilter constructs a post-DNS SSRF IP filter.
+// NewIPFilter constructs a production SSRF filter (AllowLoopback=false).
 func NewIPFilter(blockPrivate bool) *IPFilter {
-	nets := make([]*net.IPNet, 0, len(defaultBogonCIDRs))
-	for _, cidr := range defaultBogonCIDRs {
-		_, ipNet, err := net.ParseCIDR(cidr)
-		if err == nil {
-			nets = append(nets, ipNet)
-		}
-	}
-	return &IPFilter{
-		BlockPrivate: blockPrivate,
-		blockedNets:  nets,
-	}
+	return &IPFilter{BlockPrivate: blockPrivate}
 }
 
-// IsBlocked returns true when ip falls inside any blocked private/bogon range.
+// IsBlocked returns true if ip falls into any bogon, private, link-local, transition, or custom blocked range.
 func (f *IPFilter) IsBlocked(ip net.IP) bool {
-	if !f.BlockPrivate || ip == nil {
+	if f == nil {
 		return false
 	}
-	// Normalize IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1) to 4-byte IPv4.
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true // invalid IP
 	}
-	if f.AllowLoopback && ip.IsLoopback() {
+	return f.IsBlockedAddr(addr)
+}
+
+// IsBlockedAddr checks a netip.Addr (including IPv4-mapped IPv6 and zone-scoped addresses).
+func (f *IPFilter) IsBlockedAddr(addr netip.Addr) bool {
+	if f == nil {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsPrivate() {
+	if !addr.IsValid() {
 		return true
 	}
-	for _, n := range f.blockedNets {
-		if n.Contains(ip) {
+	// Reject zone-scoped link-local literals such as fe80::1%eth0!
+	if addr.Zone() != "" {
+		return f.BlockPrivate
+	}
+
+	unmapped := addr.Unmap()
+	for _, p := range f.ExtraBlocked {
+		if p.Contains(addr) || p.Contains(unmapped) {
 			return true
+		}
+	}
+	if !f.BlockPrivate {
+		return false
+	}
+	if f.AllowLoopback && unmapped.IsLoopback() {
+		return false
+	}
+
+	// Check unmapped IPv4 / IPv6 against stdlib predicates + full IANA bogon & transition prefix list.
+	if unmapped.IsLoopback() || unmapped.IsPrivate() || unmapped.IsLinkLocalUnicast() ||
+		unmapped.IsLinkLocalMulticast() || unmapped.IsMulticast() || unmapped.IsUnspecified() {
+		return true
+	}
+	for _, p := range defaultBogonPrefixes {
+		if p.Contains(unmapped) {
+			return true
+		}
+	}
+	// Check original mapped address if it wasn't just standard ::ffff:a.b.c.d (e.g. NAT64/6to4/SIIT).
+	if addr.Is6() && !addr.Is4In6() {
+		for _, p := range defaultBogonPrefixes {
+			if p.Contains(addr) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-var btHandshakeMagic = []byte("\x13BitTorrent protocol")
+// IsBlockedLiteralHost checks whether host is a literal IP (including bracketed or zone-scoped IPv6
+// like "fe80::1%eth0") that violates the SSRF filter. Returns (isLiteralIP, blocked).
+func (f *IPFilter) IsBlockedLiteralHost(host string) (isLiteral bool, blocked bool) {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if h == "" {
+		return false, false
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		// Also catch numeric/octal/hex obfuscated IPv4 or zone-scoped junk containing '%'
+		if strings.ContainsRune(h, '%') {
+			return true, f != nil && f.BlockPrivate
+		}
+		return false, false
+	}
+	return true, f.IsBlockedAddr(addr)
+}
 
-// IsPlaintextBT inspects the first payload chunk of a TCP/UDP stream for plaintext
-// BitTorrent protocol handshake, HTTP Tracker requests, or UDP DHT Bencode traffic.
-// Note: MSE/PE encrypted BitTorrent handshakes have no plaintext magic and are not matched here.
-func IsPlaintextBT(firstPacket []byte) bool {
-	if len(firstPacket) == 0 {
+// IsPlaintextBT checks whether a payload chunk carries plaintext BitTorrent,
+// HTTP BT tracker requests, uTP/BEP-15 UDP tracker magic, or BitTorrent DHT bencoded queries.
+func IsPlaintextBT(payload []byte) bool {
+	if len(payload) == 0 {
 		return false
 	}
-	// 1. Standard BitTorrent TCP handshake: 0x13 "BitTorrent protocol"
-	if len(firstPacket) >= len(btHandshakeMagic) && bytes.HasPrefix(firstPacket, btHandshakeMagic) {
+	// 1. Standard BitTorrent TCP handshake: \x13BitTorrent protocol
+	if len(payload) >= 20 && payload[0] == 0x13 && string(payload[1:20]) == "BitTorrent protocol" {
 		return true
 	}
-	// 2. HTTP BitTorrent tracker announce/scrape GET request
-	if len(firstPacket) >= 16 && bytes.HasPrefix(firstPacket, []byte("GET ")) {
-		lineEnd := bytes.IndexByte(firstPacket, '\n')
-		if lineEnd < 0 || lineEnd > 256 {
-			lineEnd = len(firstPacket)
-			if lineEnd > 256 {
-				lineEnd = 256
-			}
+	// 2. BEP 15 UDP tracker connect magic: 0x0000041727101980 (protocol_id in first 8 bytes)
+	if len(payload) >= 16 &&
+		payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x04 && payload[3] == 0x17 &&
+		payload[4] == 0x27 && payload[5] == 0x10 && payload[6] == 0x19 && payload[7] == 0x80 {
+		return true
+	}
+	// 3. BitTorrent UDP DHT bencoded queries (d1:ad2:id20:... or d1:rd2:id20:... or d1:y1:q...)
+	if len(payload) >= 12 && payload[0] == 'd' {
+		headLen := len(payload)
+		if headLen > 96 {
+			headLen = 96
 		}
-		line := strings.ToLower(string(firstPacket[:lineEnd]))
-		if strings.Contains(line, "/announce") && strings.Contains(line, "info_hash=") {
-			return true
-		}
-		if strings.Contains(line, "/scrape") && strings.Contains(line, "info_hash=") {
+		head := string(payload[:headLen])
+		if strings.Contains(head, "1:ad2:id20:") || strings.Contains(head, "1:q4:ping") ||
+			strings.Contains(head, "1:q9:find_node") || strings.Contains(head, "1:q9:get_peers") ||
+			strings.Contains(head, "1:q13:announce_peer") {
 			return true
 		}
 	}
-	// 3. BitTorrent Mainline DHT UDP bencode query/response: d1:ad2:id20:... or d1:rd2:id20:...
-	if len(firstPacket) >= 12 && firstPacket[0] == 'd' && firstPacket[len(firstPacket)-1] == 'e' {
-		if bytes.Contains(firstPacket[:min(len(firstPacket), 64)], []byte("1:ad2:id20:")) ||
-			bytes.Contains(firstPacket[:min(len(firstPacket), 64)], []byte("1:rd2:id20:")) ||
-			bytes.Contains(firstPacket[:min(len(firstPacket), 64)], []byte("9:info_hash20:")) {
+	// 4. Plaintext HTTP BitTorrent tracker / magnet / scrape
+	if len(payload) >= 16 && (strings.HasPrefix(string(payload[:4]), "GET ") || strings.HasPrefix(string(payload[:5]), "POST ")) {
+		limit := len(payload)
+		if limit > 512 {
+			limit = 512
+		}
+		lower := strings.ToLower(string(payload[:limit]))
+		if strings.Contains(lower, "info_hash=") && (strings.Contains(lower, "peer_id=") || strings.Contains(lower, "/announce") || strings.Contains(lower, "/scrape")) {
 			return true
 		}
 	}

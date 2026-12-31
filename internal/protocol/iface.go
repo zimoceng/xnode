@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,11 +42,72 @@ type Deps struct {
 	PanelConfig      *panel.NodeConfigResp
 	Limiter          *limiter.Manager
 	Dialer           *outbound.Dialer
+	PreAuthSem       chan struct{} // process-wide cap on unauthenticated handshakes & fallback tunnels
 	CertDir          string
 	Logger           *slog.Logger
 	HandshakeTimeout time.Duration
 	TCPIdleTimeout   time.Duration
 	UDPIdleTimeout   time.Duration
+}
+
+// AcquirePreAuth attempts to reserve a pre-auth/fallback concurrency slot without blocking forever.
+// Returns (releaseFunc, true) on success, or (nil, false) when saturated or ctx canceled.
+func AcquirePreAuth(ctx context.Context, sem chan struct{}) (func(), bool) {
+	if sem == nil {
+		return func() {}, true
+	}
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-sem })
+		}, true
+	case <-ctx.Done():
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+// RecoverConn guards per-connection goroutines so malformed client frames can never crash the daemon.
+func RecoverConn(logger *slog.Logger, proto string) {
+	if r := recover(); r != nil {
+		if logger != nil {
+			logger.Error("recovered panic in connection handler",
+				"protocol", proto,
+				"panic", fmt.Sprint(r),
+				"stack", string(debug.Stack()))
+		}
+	}
+}
+
+// AcceptWithBackoff wraps ln.Accept with exponential backoff (5ms..1s) on transient/EMFILE errors,
+// preventing 100% CPU tight-loop storms while exiting cleanly on context cancellation or listener close.
+func AcceptWithBackoff(ctx context.Context, ln net.Listener, logger *slog.Logger, proto string) (net.Conn, error) {
+	backoff := 5 * time.Millisecond
+	for {
+		conn, err := ln.Accept()
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			return nil, err
+		}
+		if logger != nil {
+			logger.Warn("accept error, backing off", "protocol", proto, "backoff", backoff, "err", err)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > time.Second {
+			backoff = time.Second
+		}
+	}
 }
 
 // BuildTLSConfig builds a server TLS config (supporting file, selfsigned, http ACME, and dns ACME).
@@ -215,73 +278,137 @@ func ResolveListenAddr(nc config.NodeConfig, pc *panel.NodeConfigResp) (listenIP
 	return listenIP, port, nil
 }
 
-const builtinDecoyHTML = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+const (
+	builtinNotFoundBody   = "404 page not found\n"
+	builtinBadRequestBody = "400 Bad Request\n"
+	fallbackIdleTimeout   = 30 * time.Second
+	fallbackMaxDuration   = 2 * time.Minute
+)
 
-type replayConn struct {
+type prefixConn struct {
 	net.Conn
-	br *bufio.Reader
+	r io.Reader
 }
 
-func (c *replayConn) Read(p []byte) (int, error) {
-	return c.br.Read(p)
+func (c *prefixConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func (c *prefixConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 // ServeFallback handles unauthorized probes on Trojan / AnyTLS / VLESS-TLS ports.
 //   - fallbackAddr == "": closes silently
-//   - fallbackAddr == "builtin": serves a spec-compliant HTTP/2 (h2) or HTTP/1.1 nginx-style 404 decoy
-//     matching the negotiated TLS ALPN (eliminating h2 PROTOCOL_ERROR probing fingerprints!)
-//   - fallbackAddr == "host:port": transparently replays peeked bytes and proxies bidirectionally to decoy server
-func ServeFallback(ctx context.Context, fallbackAddr string, clientConn net.Conn, br *bufio.Reader) {
+//   - fallbackAddr == "builtin": serves a standards-compliant HTTP/2 (h2) or HTTP/1.1 404/400 response
+//     matching negotiated TLS ALPN without forged Server headers or bufio.Reader error poisoning.
+//   - fallbackAddr == "host:port": replays initialBytes and proxies bidirectionally with bounded idle/max timeouts.
+func ServeFallback(ctx context.Context, fallbackAddr string, clientConn net.Conn, initialBytes []byte) {
 	fbAddr := strings.TrimSpace(fallbackAddr)
 	if fbAddr == "" {
 		return
 	}
+	// Always clear prior handshake deadlines before entering fallback mode.
+	_ = clientConn.SetDeadline(time.Time{})
+
+	replayReader := io.Reader(clientConn)
+	if len(initialBytes) > 0 {
+		replayReader = io.MultiReader(bytes.NewReader(initialBytes), clientConn)
+	}
+	replay := &prefixConn{Conn: clientConn, r: replayReader}
+
 	if strings.EqualFold(fbAddr, "builtin") {
-		_ = clientConn.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = clientConn.SetDeadline(time.Now().Add(10 * time.Second))
 		isH2 := false
 		if tc, ok := clientConn.(*tls.Conn); ok && tc.ConnectionState().NegotiatedProtocol == "h2" {
 			isH2 = true
 		}
 		if isH2 {
 			h2s := &http2.Server{
-				IdleTimeout: 3 * time.Second,
+				IdleTimeout: 5 * time.Second,
 			}
-			h2s.ServeConn(&replayConn{Conn: clientConn, br: br}, &http2.ServeConnOpts{
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.Header().Set("Server", "nginx")
-					w.Header().Set("Content-Type", "text/html")
-					w.WriteHeader(http.StatusNotFound)
-					_, _ = io.WriteString(w, builtinDecoyHTML)
-				}),
+			h2s.ServeConn(replay, &http2.ServeConnOpts{
+				Handler: http.NotFoundHandler(),
 			})
 			return
 		}
-		// HTTP/1.1 fallback
-		tmp := make([]byte, 2048)
-		_, _ = br.Read(tmp)
-		resp := fmt.Sprintf("HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-			len(builtinDecoyHTML), builtinDecoyHTML)
+		// Standards-compliant HTTP/1.1 parsing via net/http (validates method/headers, honors HEAD, emits Date).
+		req, err := http.ReadRequest(bufio.NewReaderSize(replay, 4096))
+		dateHdr := time.Now().UTC().Format(http.TimeFormat)
+		if err != nil {
+			resp := fmt.Sprintf(
+				"HTTP/1.1 400 Bad Request\r\nDate: %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+				dateHdr, len(builtinBadRequestBody), builtinBadRequestBody,
+			)
+			_, _ = clientConn.Write([]byte(resp))
+			return
+		}
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		body := builtinNotFoundBody
+		if req.Method == http.MethodHead {
+			body = ""
+		}
+		resp := fmt.Sprintf(
+			"HTTP/1.1 404 Not Found\r\nDate: %s\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			dateHdr, len(builtinNotFoundBody), body,
+		)
 		_, _ = clientConn.Write([]byte(resp))
 		return
 	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-	fbConn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", fbAddr)
+
+	dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+	fbConn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dialCtx, "tcp", fbAddr)
+	cancelDial()
 	if err != nil {
 		return
 	}
 	defer fbConn.Close()
+
+	// Hard overall cap on unauthenticated fallback tunnels to prevent slowloris FD exhaustion.
+	maxTimer := time.AfterFunc(fallbackMaxDuration, func() {
+		_ = clientConn.Close()
+		_ = fbConn.Close()
+	})
+	defer maxTimer.Stop()
+
+	copyIdle := func(dst net.Conn, src io.Reader, srcDeadlineConn net.Conn) {
+		buf := make([]byte, 16*1024)
+		for {
+			_ = srcDeadlineConn.SetReadDeadline(time.Now().Add(fallbackIdleTimeout))
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(fallbackIdleTimeout))
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(fbConn, br)
+		copyIdle(fbConn, replay, clientConn)
 		if tc, ok := fbConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		_ = fbConn.SetWriteDeadline(time.Now())
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, fbConn)
+		copyIdle(clientConn, fbConn, fbConn)
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
 		_ = clientConn.SetReadDeadline(time.Now())
 	}()
 	wg.Wait()
