@@ -1,0 +1,32 @@
+# xiaov2b-node 流媒体 / AI 域名解锁示例规则文件 (兼容 Clash/Mihomo 与纯域名列表)
+# 放于 /etc/xiaov2b-node/rules/ 下并在 config.yml 的 dns.unlock_rules[].rule_files 中引用
+# 支持热重载：直接编辑保存本文件后约 10 秒内自动生效，无需重启服务！
+
+# --- Netflix ---
+DOMAIN-SUFFIX,netflix.com
+DOMAIN-SUFFIX,netflix.net
+DOMAIN-SUFFIX,nflxvideo.net
+DOMAIN-SUFFIX,nflximg.net
+DOMAIN-SUFFIX,nflxso.net
+DOMAIN-SUFFIX,nflxext.com
+
+# --- Disney+ ---
+DOMAIN-SUFFIX,disneyplus.com
+DOMAIN-SUFFIX,disney-plus.net
+DOMAIN-SUFFIX,bamgrid.com
+DOMAIN-SUFFIX,dssott.com
+
+# --- OpenAI / ChatGPT ---
+DOMAIN-SUFFIX,openai.com
+DOMAIN-SUFFIX,chatgpt.com
+DOMAIN-SUFFIX,oaistatic.com
+DOMAIN-SUFFIX,oaiusercontent.com
+
+# --- Anthropic / Claude ---
+DOMAIN-SUFFIX,anthropic.com
+DOMAIN-SUFFIX,claude.ai
+
+# --- TikTok ---
+DOMAIN-SUFFIX,tiktokv.com
+DOMAIN-SUFFIX,tiktokcdn.com
+DOMAIN-SUFFIX,byteoversea.com

@@ -1,0 +1,674 @@
+package vless
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/xtls/reality"
+
+	"xiaov2b-node/internal/audit"
+	"xiaov2b-node/internal/config"
+	"xiaov2b-node/internal/limiter"
+	"xiaov2b-node/internal/panel"
+	"xiaov2b-node/internal/protocol"
+)
+
+// Pure-Go VLESS + Vision (xtls-rprx-vision) + XUDP (CommandMux=0x03) + Official xtls/reality (e1986a4d31ca)
+// ZERO sing-vmess / ZERO sing-box / ZERO full xray-core engine!
+
+const (
+	vlessCmdTCP = 0x01
+	vlessCmdUDP = 0x02
+	vlessCmdMux = 0x03
+)
+
+// Server implements VLESS over REALITY, standard TLS, or plain TCP.
+type Server struct {
+	deps       protocol.Deps
+	mode       string // "reality", "tls", "plain"
+	realityCfg atomic.Pointer[reality.Config]
+	tlsCfg     *tls.Config
+
+	mu            sync.RWMutex
+	users         map[[16]byte]string // raw 16-byte UUID -> canonical string UUID
+	ln            net.Listener
+	listenSummary string
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+}
+
+func New(deps protocol.Deps) (*Server, error) {
+	// Validate network transport explicitly so panels misconfigured with ws/grpc fail loudly.
+	netMode := strings.ToLower(strings.TrimSpace(deps.PanelConfig.Network))
+	if netMode != "" && netMode != "tcp" && netMode != "raw" {
+		return nil, fmt.Errorf("vless currently supports network=tcp/raw only (VLESS+Vision+REALITY/TLS), panel configured network=%q", deps.PanelConfig.Network)
+	}
+
+	s := &Server{
+		deps:  deps,
+		users: make(map[[16]byte]string, 512),
+	}
+
+	useReality := deps.NodeConfig.CertMode == "reality" || deps.NodeConfig.Reality != nil || int(deps.PanelConfig.TLS) == 2
+	useTLS := !useReality && (deps.NodeConfig.CertMode == "file" || deps.NodeConfig.CertMode == "selfsigned" || deps.NodeConfig.CertMode == "http" || deps.NodeConfig.CertMode == "dns" || int(deps.PanelConfig.TLS) == 1)
+
+	if useReality {
+		rc, err := buildRealityConfig(deps.NodeConfig.Reality, deps.PanelConfig)
+		if err != nil {
+			return nil, fmt.Errorf("vless reality config: %w", err)
+		}
+		s.mode = "reality"
+		s.realityCfg.Store(rc)
+	} else if useTLS {
+		s.mode = "tls"
+	} else {
+		s.mode = "plain"
+	}
+	return s, nil
+}
+
+func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp) (*reality.Config, error) {
+	ts := pc.TLSSettings
+	if ts == nil && local == nil {
+		return nil, errors.New("REALITY requires panel tls_settings or local nodes[].reality block")
+	}
+
+	// PrivateKey: local override takes precedence, otherwise inherit from panel tls_settings.
+	rawPriv := ""
+	if local != nil && strings.TrimSpace(local.PrivateKey) != "" {
+		rawPriv = strings.TrimSpace(local.PrivateKey)
+	} else if ts != nil {
+		rawPriv = strings.TrimSpace(string(ts.PrivateKey))
+	}
+	privBytes, err := decodeRealityPrivateKey(rawPriv)
+	if err != nil {
+		return nil, fmt.Errorf("decode reality private_key (tip: run `xnode reality-key`): %w", err)
+	}
+
+	// Dest: local override > panel dest > panel server_name > local server_names[0]
+	dest := ""
+	if local != nil && strings.TrimSpace(local.Dest) != "" {
+		dest = strings.TrimSpace(local.Dest)
+	} else if ts != nil && strings.TrimSpace(string(ts.Dest)) != "" {
+		dest = strings.TrimSpace(string(ts.Dest))
+	} else if ts != nil && strings.TrimSpace(string(ts.ServerName)) != "" {
+		dest = strings.TrimSpace(strings.Split(string(ts.ServerName), ",")[0])
+	} else if local != nil && len(local.ServerNames) > 0 {
+		dest = strings.TrimSpace(local.ServerNames[0])
+	}
+	if dest == "" {
+		return nil, errors.New("reality dest/server_name is empty")
+	}
+	if !strings.Contains(dest, ":") {
+		port := "443"
+		if ts != nil && strings.TrimSpace(string(ts.ServerPort)) != "" {
+			port = strings.TrimSpace(string(ts.ServerPort))
+		}
+		dest = net.JoinHostPort(dest, port)
+	}
+
+	// ServerNames: local override if non-empty, else panel server_name (comma-separated), else dest host.
+	serverNames := make(map[string]bool)
+	if local != nil && len(local.ServerNames) > 0 {
+		for _, sn := range local.ServerNames {
+			if sn = strings.TrimSpace(sn); sn != "" {
+				serverNames[sn] = true
+			}
+		}
+	} else if ts != nil {
+		for _, sn := range strings.Split(string(ts.ServerName), ",") {
+			if sn = strings.TrimSpace(sn); sn != "" {
+				serverNames[sn] = true
+			}
+		}
+	}
+	if len(serverNames) == 0 {
+		h, _, _ := net.SplitHostPort(dest)
+		if h != "" {
+			serverNames[h] = true
+		}
+	}
+
+	// ShortIDs: local override if non-empty, else panel short_id (comma-separated), else empty short_id.
+	shortIDs := make(map[[8]byte]bool)
+	var rawSIDs []string
+	if local != nil && len(local.ShortIDs) > 0 {
+		rawSIDs = local.ShortIDs
+	} else if ts != nil {
+		rawSIDs = strings.Split(string(ts.ShortID), ",")
+	}
+	for _, sidHex := range rawSIDs {
+		sidHex = strings.TrimSpace(sidHex)
+		if sidHex == "" {
+			shortIDs[[8]byte{}] = true
+			continue
+		}
+		b, err := hex.DecodeString(sidHex)
+		if err != nil || len(b) > 8 {
+			return nil, fmt.Errorf("invalid reality short_id %q", sidHex)
+		}
+		var sid [8]byte
+		copy(sid[:], b)
+		shortIDs[sid] = true
+	}
+	if len(shortIDs) == 0 {
+		shortIDs[[8]byte{}] = true
+	}
+
+	var xver byte
+	if local != nil && (local.Xver == 1 || local.Xver == 2) {
+		xver = byte(local.Xver)
+	} else if ts != nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(string(ts.Xver))); err == nil && (v == 1 || v == 2) {
+			xver = byte(v)
+		}
+	}
+
+	// Default 5m clock skew tolerance for mobile clients; honor local or panel max_time_diff (ms).
+	maxTimeDiff := 5 * time.Minute
+	if local != nil && local.MaxTimeDiff > 0 {
+		maxTimeDiff = time.Duration(local.MaxTimeDiff) * time.Millisecond
+	} else if ts != nil && int(ts.MaxTimeDiff) > 0 {
+		maxTimeDiff = time.Duration(int(ts.MaxTimeDiff)) * time.Millisecond
+	}
+
+	return &reality.Config{
+		Show:                   false, // NEVER spam stdout/journald in production!
+		SessionTicketsDisabled: true,  // REQUIRED by xtls/reality!
+		DialContext:            (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		Type:                   "tcp",
+		Dest:                   dest,
+		Xver:                   xver,
+		ServerNames:            serverNames,
+		PrivateKey:             privBytes,
+		MaxTimeDiff:            maxTimeDiff,
+		ShortIds:               shortIDs,
+	}, nil
+}
+
+func decodeRealityPrivateKey(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, errors.New("empty private_key")
+	}
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	if b, err := hex.DecodeString(s); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	return nil, errors.New("private_key must decode to 32 bytes (base64url/base64/hex)")
+}
+
+// ParseUUID16 parses a canonical 36-char (or 32-hex) UUID into a 16-byte array.
+func ParseUUID16(s string) ([16]byte, error) {
+	var out [16]byte
+	clean := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(clean) != 32 {
+		return out, fmt.Errorf("invalid uuid length %d", len(clean))
+	}
+	b, err := hex.DecodeString(clean)
+	if err != nil || len(b) != 16 {
+		return out, fmt.Errorf("invalid uuid hex: %w", err)
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+func (s *Server) UpdateUsers(users []panel.User) error {
+	next := make(map[[16]byte]string, len(users))
+	for _, u := range users {
+		uuidStr := strings.TrimSpace(u.UUID)
+		if uuidStr == "" {
+			continue
+		}
+		if id16, err := ParseUUID16(uuidStr); err == nil {
+			next[id16] = uuidStr
+		}
+	}
+	s.mu.Lock()
+	s.users = next
+	s.mu.Unlock()
+	return nil
+}
+
+// UpdateConfig hot-reloads REALITY short_id / server_name / dest / private_key without dropping connections.
+func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
+	if s.mode != "reality" || nodeCfg == nil {
+		return nil
+	}
+	rc, err := buildRealityConfig(s.deps.NodeConfig.Reality, nodeCfg)
+	if err != nil {
+		return err
+	}
+	reality.DetectPostHandshakeRecordsLens(rc)
+	s.realityCfg.Store(rc)
+	return nil
+}
+
+func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
+	if err := s.UpdateUsers(users); err != nil {
+		return err
+	}
+	listenIP, port, err := protocol.ResolveListenAddr(s.deps.NodeConfig, s.deps.PanelConfig)
+	if err != nil {
+		return err
+	}
+	bindAddr := net.JoinHostPort(listenIP, strconv.Itoa(port))
+
+	ctx, cancel := context.WithCancel(parentCtx)
+
+	if s.mode == "reality" {
+		if rc := s.realityCfg.Load(); rc != nil {
+			reality.DetectPostHandshakeRecordsLens(rc)
+		}
+	} else if s.mode == "tls" {
+		sni := s.deps.NodeConfig.SNI
+		if sni == "" && s.deps.PanelConfig.TLSSettings != nil {
+			sni = string(s.deps.PanelConfig.TLSSettings.ServerName)
+		}
+		if sni == "" {
+			sni = s.deps.PanelConfig.ServerName
+		}
+		if sni == "" {
+			sni = s.deps.PanelConfig.Host
+		}
+		tc, err := protocol.BuildTLSConfig(ctx, s.deps, sni, []string{"h2", "http/1.1"})
+		if err != nil {
+			cancel()
+			return fmt.Errorf("vless tls config: %w", err)
+		}
+		s.tlsCfg = tc
+	}
+
+	rawLn, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		cancel()
+		return fmt.Errorf("vless listen %s: %w", bindAddr, err)
+	}
+
+	var ln net.Listener = rawLn
+	if s.mode == "tls" {
+		ln = tls.NewListener(rawLn, s.tlsCfg)
+	}
+
+	hostDisp := listenIP
+	if hostDisp == "" {
+		hostDisp = "*"
+	}
+	desc := "VLESS+" + strings.ToUpper(s.mode)
+	if strings.Contains(strings.ToLower(s.deps.PanelConfig.Flow), "vision") || strings.Contains(strings.ToLower(s.deps.NodeConfig.Flow), "vision") {
+		desc += "+Vision"
+	}
+
+	s.mu.Lock()
+	s.ln = ln
+	s.cancel = cancel
+	s.listenSummary = fmt.Sprintf("%s:%d/TCP (%s)", hostDisp, port, desc)
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.acceptLoop(ctx, ln)
+	return nil
+}
+
+func (s *Server) ListenSummary() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.listenSummary
+}
+
+func (s *Server) Close() error {
+	s.mu.Lock()
+	cancel := s.cancel
+	ln := s.ln
+	s.ln = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	var err error
+	if ln != nil {
+		err = ln.Close()
+	}
+	s.wg.Wait()
+	return err
+}
+
+func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
+	defer s.wg.Done()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		go s.handleConn(ctx, c)
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
+	defer raw.Close()
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	hsTimeout := s.deps.HandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+
+	var conn net.Conn = raw
+	if s.mode == "reality" {
+		rcCfg := s.realityCfg.Load()
+		if rcCfg == nil {
+			return
+		}
+		hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
+		rc, err := reality.Server(hsCtx, raw, rcCfg)
+		cancel()
+		if err != nil {
+			// Unauthorized probers are transparently mirrored to dest by reality.Server().
+			return
+		}
+		conn = rc
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(hsTimeout))
+	br := bufio.NewReaderSize(conn, 8192)
+
+	// Peek first 18 bytes ([ver:1=0] [uuid:16] [addonsLen:1]) so VLESS+TLS can transparently fall back on probes!
+	peek, err := br.Peek(18)
+	if err != nil {
+		if s.mode == "tls" && br.Buffered() > 0 && s.deps.NodeConfig.FallbackAddr != "" {
+			s.serveTLSFallback(ctx, conn, br)
+		}
+		return
+	}
+	if peek[0] != 0x00 {
+		if s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
+			s.serveTLSFallback(ctx, conn, br)
+		}
+		return
+	}
+	var id16 [16]byte
+	copy(id16[:], peek[1:17])
+
+	s.mu.RLock()
+	userUUID, ok := s.users[id16]
+	s.mu.RUnlock()
+	if !ok {
+		if s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
+			s.serveTLSFallback(ctx, conn, br)
+		}
+		return
+	}
+
+	addonsLen := int(peek[17])
+	_, _ = br.Discard(18)
+
+	flow := ""
+	if addonsLen > 0 {
+		addons := make([]byte, addonsLen)
+		if _, err := io.ReadFull(br, addons); err != nil {
+			return
+		}
+		flow = parseVLESSAddonsFlow(addons)
+	}
+
+	// Read command byte FIRST: CommandMux (0x03) carries NO port/addr in the VLESS header!
+	cmd, err := br.ReadByte()
+	if err != nil {
+		return
+	}
+
+	var dstHost string
+	var dstPort int
+	if cmd == vlessCmdTCP || cmd == vlessCmdUDP {
+		var portBuf [2]byte
+		if _, err := io.ReadFull(br, portBuf[:]); err != nil {
+			return
+		}
+		dstPort = int(binary.BigEndian.Uint16(portBuf[:]))
+		dstHost, err = readVLESSAddr(br)
+		if err != nil {
+			return
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	// Register the RAW socket closer so eviction/CloseAll NEVER emits an outer TLS close_notify into Direct streams!
+	handle, err := s.deps.Limiter.RegisterConn(userUUID, raw.RemoteAddr().String(), raw)
+	if err != nil {
+		return
+	}
+	defer handle.Release()
+
+	useVision := strings.HasPrefix(strings.ToLower(flow), "xtls-rprx-vision") && (s.mode == "reality" || s.mode == "tls")
+
+	switch cmd {
+	case vlessCmdTCP:
+		targetConn, err := s.deps.Dialer.DialTCP(ctx, dstHost, dstPort)
+		if err != nil {
+			return
+		}
+		defer targetConn.Close()
+
+		if useVision {
+			visionRelay(ctx, conn, br, targetConn, id16, handle, s.deps.Dialer, s.deps.TCPIdleTimeout)
+			return
+		}
+
+		vConn := &vlessStdConn{Conn: conn, br: br}
+		s.deps.Dialer.CopyBidiTCP(ctx, vConn, targetConn, handle, s.deps.TCPIdleTimeout)
+
+	case vlessCmdUDP:
+		if err := handle.AcquireUDPSession(); err != nil {
+			return
+		}
+		defer handle.ReleaseUDPSession()
+		var stream net.Conn
+		if useVision {
+			stream = newVisionStreamConn(conn, br, id16)
+		} else {
+			stream = &vlessStdConn{Conn: conn, br: br}
+		}
+		s.handleUDP(ctx, stream, dstHost, dstPort, handle)
+
+	case vlessCmdMux:
+		var stream net.Conn
+		if useVision {
+			stream = newVisionStreamConn(conn, br, id16)
+		} else {
+			stream = &vlessStdConn{Conn: conn, br: br}
+		}
+		s.handleXUDP(ctx, stream, handle)
+	}
+}
+
+func (s *Server) serveTLSFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader) {
+	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, br)
+}
+
+func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string, dstPort int, handle *limiter.UserHandle) {
+	dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, dstHost)
+	if err != nil {
+		return
+	}
+	udpConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: dstIP, Port: dstPort})
+	if err != nil {
+		return
+	}
+	defer udpConn.Close()
+
+	idle := s.deps.UDPIdleTimeout
+	if idle <= 0 {
+		idle = 2 * time.Minute
+	}
+
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client -> Target UDP (length-prefixed uint16 packets)
+	go func() {
+		defer wg.Done()
+		defer udpConn.Close()
+		var lenBuf [2]byte
+		for {
+			_ = stream.SetReadDeadline(time.Now().Add(idle))
+			if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+				return
+			}
+			pLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+			if pLen == 0 {
+				continue
+			}
+			payload := make([]byte, pLen)
+			if _, err := io.ReadFull(stream, payload); err != nil {
+				return
+			}
+			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
+				continue
+			}
+			if err := handle.RecordUpload(ctx, pLen); err != nil {
+				return
+			}
+			_, _ = udpConn.Write(payload)
+		}
+	}()
+
+	// Target UDP -> Client
+	go func() {
+		defer wg.Done()
+		defer stream.Close()
+		buf := make([]byte, 65536)
+		for {
+			_ = udpConn.SetReadDeadline(time.Now().Add(idle))
+			n, err := udpConn.Read(buf)
+			if err != nil {
+				return
+			}
+			if err := handle.RecordDownload(ctx, n); err != nil {
+				return
+			}
+			frame := make([]byte, 2+n)
+			binary.BigEndian.PutUint16(frame[0:2], uint16(n))
+			copy(frame[2:], buf[:n])
+			writeMu.Lock()
+			_, wErr := stream.Write(frame)
+			writeMu.Unlock()
+			if wErr != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+// readVLESSAddr parses VLESS addrType (1=IPv4, 2=Domain, 3=IPv6).
+func readVLESSAddr(r io.Reader) (string, error) {
+	var atyp [1]byte
+	if _, err := io.ReadFull(r, atyp[:]); err != nil {
+		return "", err
+	}
+	switch atyp[0] {
+	case 0x01:
+		var ip [4]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		return net.IP(ip[:]).String(), nil
+	case 0x02:
+		var l [1]byte
+		if _, err := io.ReadFull(r, l[:]); err != nil {
+			return "", err
+		}
+		dom := make([]byte, l[0])
+		if _, err := io.ReadFull(r, dom); err != nil {
+			return "", err
+		}
+		return string(dom), nil
+	case 0x03:
+		var ip [16]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		return net.IP(ip[:]).String(), nil
+	default:
+		return "", fmt.Errorf("unsupported vless addrType 0x%02x", atyp[0])
+	}
+}
+
+// parseVLESSAddonsFlow parses protobuf field 1 (string Flow) from VLESS Addons bytes.
+func parseVLESSAddonsFlow(b []byte) string {
+	i := 0
+	for i < len(b) {
+		tag := b[i]
+		i++
+		wireType := tag & 0x07
+		fieldNum := tag >> 3
+		if wireType == 2 {
+			ln, n := binary.Uvarint(b[i:])
+			if n <= 0 || i+n+int(ln) > len(b) {
+				return ""
+			}
+			i += n
+			val := b[i : i+int(ln)]
+			i += int(ln)
+			if fieldNum == 1 {
+				return string(val)
+			}
+		} else {
+			return ""
+		}
+	}
+	return ""
+}
+
+type vlessStdConn struct {
+	net.Conn
+	br       *bufio.Reader
+	respMu   sync.Mutex
+	respSent bool
+}
+
+func (c *vlessStdConn) Read(p []byte) (int, error) {
+	return c.br.Read(p)
+}
+
+func (c *vlessStdConn) Write(p []byte) (int, error) {
+	c.respMu.Lock()
+	if !c.respSent {
+		c.respSent = true
+		c.respMu.Unlock()
+		buf := make([]byte, 2+len(p))
+		buf[0], buf[1] = 0x00, 0x00
+		copy(buf[2:], p)
+		n, err := c.Conn.Write(buf)
+		if n >= 2 {
+			return n - 2, err
+		}
+		return 0, err
+	}
+	c.respMu.Unlock()
+	return c.Conn.Write(p)
+}

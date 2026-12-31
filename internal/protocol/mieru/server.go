@@ -1,0 +1,504 @@
+package mieru
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	apicommon "github.com/enfein/mieru/v3/apis/common"
+	"github.com/enfein/mieru/v3/apis/constant"
+	"github.com/enfein/mieru/v3/apis/model"
+	"github.com/enfein/mieru/v3/apis/trafficpattern"
+	"github.com/enfein/mieru/v3/pkg/appctl/appctlcommon"
+	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
+	"github.com/enfein/mieru/v3/pkg/common"
+	mproto "github.com/enfein/mieru/v3/pkg/protocol"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+
+	"xiaov2b-node/internal/audit"
+	"xiaov2b-node/internal/limiter"
+	"xiaov2b-node/internal/outbound"
+	"xiaov2b-node/internal/panel"
+	"xiaov2b-node/internal/protocol"
+)
+
+const socks5ReplyNotAllowed uint8 = 0x02
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, constant.Socks5MaxUDPHeaderLen+(1<<16))
+		return &b
+	},
+}
+
+// Server wraps official enfein/mieru v3.40.0 protocol.Mux with zero-downtime atomic user swaps.
+type Server struct {
+	deps protocol.Deps
+
+	mu            sync.Mutex
+	mux           *mproto.Mux
+	listenSummary string
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+}
+
+func New(deps protocol.Deps) *Server {
+	return &Server{deps: deps}
+}
+
+func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
+	ctx, cancel := context.WithCancel(parentCtx)
+	s.cancel = cancel
+
+	listenIP := s.deps.PanelConfig.ListenIP
+	if s.deps.NodeConfig.ListenIP != "" {
+		listenIP = s.deps.NodeConfig.ListenIP
+	}
+	if listenIP == "0.0.0.0" {
+		listenIP = ""
+	}
+	bindings, err := s.buildPortBindings(s.deps.PanelConfig)
+	if err != nil {
+		cancel()
+		return err
+	}
+	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIP, bindings, s.deps.NodeConfig.MTU)
+	if err != nil {
+		cancel()
+		return err
+	}
+	tpCfg, err := s.buildTrafficPattern(s.deps.PanelConfig)
+	if err != nil {
+		cancel()
+		return err
+	}
+
+	mieruUsers := convertMieruUsers(users)
+	if len(mieruUsers) == 0 {
+		mieruUsers = placeholderUserMap()
+	}
+
+	mux := mproto.NewMux(false)
+	mux.SetTrafficPattern(tpCfg).
+		SetServerUsers(mieruUsers).
+		SetServerUserHintIsMandatory(s.deps.NodeConfig.UserHintMandatory).
+		SetServerTCPIdleTimeout(s.deps.TCPIdleTimeout).
+		SetEndpoints(endpoints)
+
+	if err := mux.Start(); err != nil {
+		_ = mux.Close()
+		cancel()
+		return fmt.Errorf("start mieru mux: %w", err)
+	}
+
+	s.mu.Lock()
+	s.mux = mux
+	s.listenSummary = formatBindings(listenIP, bindings)
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.acceptLoop(ctx, mux)
+	return nil
+}
+
+func (s *Server) UpdateUsers(users []panel.User) error {
+	mieruUsers := convertMieruUsers(users)
+	if len(mieruUsers) == 0 {
+		mieruUsers = placeholderUserMap()
+	}
+	s.mu.Lock()
+	mux := s.mux
+	s.mu.Unlock()
+	if mux != nil {
+		mux.SetServerUsers(mieruUsers)
+	}
+	return nil
+}
+
+func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
+	if nodeCfg == nil {
+		return nil
+	}
+	listenIP := nodeCfg.ListenIP
+	if s.deps.NodeConfig.ListenIP != "" {
+		listenIP = s.deps.NodeConfig.ListenIP
+	}
+	if listenIP == "0.0.0.0" {
+		listenIP = ""
+	}
+	bindings, err := s.buildPortBindings(nodeCfg)
+	if err != nil {
+		return err
+	}
+	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIP, bindings, s.deps.NodeConfig.MTU)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	mux := s.mux
+	s.mu.Unlock()
+	if mux != nil {
+		if err := mux.UpdateEndpoints(endpoints); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.listenSummary = formatBindings(listenIP, bindings)
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *Server) ListenSummary() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listenSummary
+}
+
+func (s *Server) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.mu.Lock()
+	mux := s.mux
+	s.mux = nil
+	s.mu.Unlock()
+	var err error
+	if mux != nil {
+		err = mux.Close()
+	}
+	s.wg.Wait()
+	return err
+}
+
+func (s *Server) acceptLoop(ctx context.Context, mux *mproto.Mux) {
+	defer s.wg.Done()
+	for {
+		conn, err := mux.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
+				return
+			}
+			continue
+		}
+		go s.handleConn(ctx, conn)
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
+	proxyConn := apicommon.WrapHierarchyConn(rawConn)
+	defer proxyConn.Close()
+
+	hsTimeout := s.deps.HandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	// Read SOCKS5 request BEFORE reading UserName() (enfein/mieru populates UserName on first decrypted frame).
+	common.SetReadTimeout(proxyConn, hsTimeout)
+	req := &model.Request{}
+	err := req.ReadFromSocks5(proxyConn)
+	common.SetReadTimeout(proxyConn, 0)
+	if err != nil {
+		if errors.Is(err, model.ErrUnrecognizedAddrType) {
+			_ = model.WriteSocks5Response(proxyConn, constant.Socks5ReplyAddrTypeNotSupported, zeroBindAddr())
+		}
+		return
+	}
+
+	userCtx, ok := proxyConn.(apicommon.UserContext)
+	if !ok {
+		return
+	}
+	userUUID := userCtx.UserName()
+	if userUUID == "" {
+		return
+	}
+
+	clientIP := ""
+	if ra := proxyConn.RemoteAddr(); ra != nil {
+		clientIP = ra.String()
+	}
+	handle, err := s.deps.Limiter.RegisterConn(userUUID, clientIP, proxyConn)
+	if err != nil {
+		_ = model.WriteSocks5Response(proxyConn, socks5ReplyNotAllowed, zeroBindAddr())
+		return
+	}
+	defer handle.Release()
+
+	switch req.Command {
+	case constant.Socks5ConnectCmd:
+		host := req.DstAddr.FQDN
+		if host == "" && req.DstAddr.IP != nil {
+			host = req.DstAddr.IP.String()
+		}
+		targetConn, dErr := s.deps.Dialer.DialTCP(ctx, host, req.DstAddr.Port)
+		if dErr != nil {
+			reply := constant.Socks5ReplyHostUnreachable
+			if errors.Is(dErr, outbound.ErrBlockedBySSRF) || errors.Is(dErr, outbound.ErrBlockedByAudit) {
+				reply = socks5ReplyNotAllowed
+			}
+			_ = model.WriteSocks5Response(proxyConn, reply, zeroBindAddr())
+			return
+		}
+		defer targetConn.Close()
+		bind := zeroBindAddr()
+		if la, ok := targetConn.LocalAddr().(*net.TCPAddr); ok {
+			bind = model.AddrSpec{IP: la.IP, Port: la.Port}
+		}
+		if err := model.WriteSocks5Response(proxyConn, constant.Socks5ReplySuccess, bind); err != nil {
+			return
+		}
+		s.deps.Dialer.CopyBidiTCP(ctx, proxyConn, targetConn, handle, s.deps.TCPIdleTimeout)
+
+	case constant.Socks5UDPAssociateCmd:
+		if err := handle.AcquireUDPSession(); err != nil {
+			_ = model.WriteSocks5Response(proxyConn, socks5ReplyNotAllowed, zeroBindAddr())
+			return
+		}
+		defer handle.ReleaseUDPSession()
+		s.handleUDPAssociate(ctx, proxyConn, handle)
+
+	default:
+		_ = model.WriteSocks5Response(proxyConn, constant.Socks5ReplyCommandNotSupported, zeroBindAddr())
+	}
+}
+
+func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, handle *limiter.UserHandle) {
+	udpConn, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		_ = model.WriteSocks5Response(proxyConn, constant.Socks5ReplyHostUnreachable, zeroBindAddr())
+		return
+	}
+	defer udpConn.Close()
+
+	localUDP, ok := udpConn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		_ = model.WriteSocks5Response(proxyConn, constant.Socks5ReplyHostUnreachable, zeroBindAddr())
+		return
+	}
+	bind := model.AddrSpec{IP: net.IP{0, 0, 0, 0}, Port: localUDP.Port}
+	if err := model.WriteSocks5Response(proxyConn, constant.Socks5ReplySuccess, bind); err != nil {
+		return
+	}
+
+	tracked := limiter.NewTrackedConn(ctx, proxyConn, handle)
+	tunnel := apicommon.NewPacketOverStreamTunnel(tracked)
+	idleTimeout := s.deps.UDPIdleTimeout
+	var addrMap sync.Map
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		defer udpConn.Close()
+		bufPtr := udpBufPool.Get().(*[]byte)
+		defer udpBufPool.Put(bufPtr)
+		buf := (*bufPtr)[:1<<16]
+		for {
+			if idleTimeout > 0 {
+				_ = udpConn.SetDeadline(time.Now().Add(idleTimeout))
+			}
+			nr, err := tunnel.Read(buf)
+			if err != nil {
+				return
+			}
+			addr, header, payload, err := parseSocks5UDP(buf[:nr])
+			if err != nil {
+				return
+			}
+			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
+				continue
+			}
+			dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, addr.Host)
+			if err != nil {
+				continue
+			}
+			dstAddr := &net.UDPAddr{IP: dstIP, Port: addr.Port}
+			hdrCopy := append([]byte(nil), header...)
+			addrMap.Store(dstAddr.String(), hdrCopy)
+			_, _ = udpConn.WriteToUDP(payload, dstAddr)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		defer tunnel.Close()
+		bufPtr := udpBufPool.Get().(*[]byte)
+		defer udpBufPool.Put(bufPtr)
+		buf := *bufPtr
+		payload := buf[constant.Socks5MaxUDPHeaderLen:]
+		for {
+			if idleTimeout > 0 {
+				_ = udpConn.SetDeadline(time.Now().Add(idleTimeout))
+			}
+			nr, fromAddr, err := udpConn.ReadFromUDP(payload)
+			if err != nil {
+				return
+			}
+			var header []byte
+			if v, ok := addrMap.Load(fromAddr.String()); ok {
+				header = v.([]byte)
+			} else {
+				addrPart := protocol.EncodeUDPAddr(fromAddr)
+				header = append([]byte{0, 0, 0}, addrPart...)
+				addrMap.Store(fromAddr.String(), header)
+			}
+			start := constant.Socks5MaxUDPHeaderLen - len(header)
+			copy(buf[start:constant.Socks5MaxUDPHeaderLen], header)
+			if _, err := tunnel.Write(buf[start : constant.Socks5MaxUDPHeaderLen+nr]); err != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+func (s *Server) buildPortBindings(nodeCfg *panel.NodeConfigResp) ([]*appctlpb.PortBinding, error) {
+	transportStr := strings.ToUpper(strings.TrimSpace(nodeCfg.Transport))
+	if s.deps.NodeConfig.TransportOverride != "" {
+		transportStr = s.deps.NodeConfig.TransportOverride
+	}
+	if transportStr == "" {
+		transportStr = "TCP"
+	}
+
+	var protos []appctlpb.TransportProtocol
+	switch transportStr {
+	case "TCP":
+		protos = []appctlpb.TransportProtocol{appctlpb.TransportProtocol_TCP}
+	case "UDP":
+		protos = []appctlpb.TransportProtocol{appctlpb.TransportProtocol_UDP}
+	case "BOTH", "TCP+UDP", "UDP+TCP":
+		protos = []appctlpb.TransportProtocol{appctlpb.TransportProtocol_TCP, appctlpb.TransportProtocol_UDP}
+	default:
+		return nil, fmt.Errorf("unsupported mieru transport %q", transportStr)
+	}
+
+	portRange := strings.TrimSpace(nodeCfg.Ports)
+	if s.deps.NodeConfig.PortRangeOverride != "" {
+		portRange = strings.TrimSpace(s.deps.NodeConfig.PortRangeOverride)
+	}
+	singlePort := int(nodeCfg.ServerPort)
+	if s.deps.NodeConfig.PortOverride > 0 {
+		singlePort = s.deps.NodeConfig.PortOverride
+		portRange = ""
+	}
+
+	var bindings []*appctlpb.PortBinding
+	for _, p := range protos {
+		tp := p
+		if portRange != "" && strings.Contains(portRange, "-") {
+			bindings = append(bindings, &appctlpb.PortBinding{
+				PortRange: proto.String(portRange),
+				Protocol:  &tp,
+			})
+		} else if singlePort > 0 && singlePort <= 65535 {
+			bindings = append(bindings, &appctlpb.PortBinding{
+				Port:     proto.Int32(int32(singlePort)),
+				Protocol: &tp,
+			})
+		} else {
+			return nil, fmt.Errorf("no valid server_port (%d) or ports (%q)", singlePort, portRange)
+		}
+	}
+	return bindings, nil
+}
+
+func (s *Server) buildTrafficPattern(nodeCfg *panel.NodeConfigResp) (*trafficpattern.Config, error) {
+	rawStr := strings.TrimSpace(s.deps.NodeConfig.TrafficPattern)
+	if rawStr == "" && len(nodeCfg.TrafficPattern) > 0 {
+		trimmed := strings.TrimSpace(string(nodeCfg.TrafficPattern))
+		if trimmed != "" && trimmed != "null" && trimmed != `""` && trimmed != "{}" {
+			var asString string
+			if err := json.Unmarshal(nodeCfg.TrafficPattern, &asString); err == nil {
+				rawStr = strings.TrimSpace(asString)
+			} else {
+				rawStr = trimmed
+			}
+		}
+	}
+	if rawStr == "" {
+		return trafficpattern.NewConfig(nil)
+	}
+	var pbTP appctlpb.TrafficPattern
+	if strings.HasPrefix(rawStr, "{") {
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(rawStr), &pbTP); err != nil {
+			return nil, err
+		}
+		return trafficpattern.NewConfig(&pbTP)
+	}
+	decoded, err := trafficpattern.Decode(rawStr)
+	if err != nil {
+		return nil, err
+	}
+	return trafficpattern.NewConfig(decoded)
+}
+
+func convertMieruUsers(users []panel.User) map[string]*appctlpb.User {
+	pbList := make([]*appctlpb.User, 0, len(users))
+	for _, u := range users {
+		uuid := strings.TrimSpace(u.UUID)
+		if uuid == "" || len(uuid) > 64 {
+			continue
+		}
+		pbUser := &appctlpb.User{
+			Name:     proto.String(uuid),
+			Password: proto.String(uuid),
+		}
+		appctlcommon.HashUserPassword(pbUser, false)
+		pbList = append(pbList, pbUser)
+	}
+	return appctlcommon.UserListToMap(pbList)
+}
+
+func placeholderUserMap() map[string]*appctlpb.User {
+	u := &appctlpb.User{
+		Name:     proto.String("__xiaov2b_placeholder__"),
+		Password: proto.String("__disabled_placeholder__"),
+	}
+	appctlcommon.HashUserPassword(u, false)
+	return appctlcommon.UserListToMap([]*appctlpb.User{u})
+}
+
+func parseSocks5UDP(b []byte) (protocol.Addr, []byte, []byte, error) {
+	if len(b) < 7 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
+		return protocol.Addr{}, nil, nil, errors.New("invalid socks5 udp datagram")
+	}
+	addr, consumed, err := protocol.ParseSocks5Addr(b[3:])
+	if err != nil {
+		return protocol.Addr{}, nil, nil, err
+	}
+	hdrLen := 3 + consumed
+	return addr, b[:hdrLen], b[hdrLen:], nil
+}
+
+func formatBindings(listenIP string, bindings []*appctlpb.PortBinding) string {
+	host := listenIP
+	if host == "" {
+		host = "*"
+	}
+	parts := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		p := b.GetProtocol().String()
+		if b.GetPortRange() != "" {
+			parts = append(parts, fmt.Sprintf("%s:%s/%s", host, b.GetPortRange(), p))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s:%d/%s", host, b.GetPort(), p))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func zeroBindAddr() model.AddrSpec {
+	return model.AddrSpec{IP: net.IP{0, 0, 0, 0}, Port: 0}
+}
+
+var _ = binary.BigEndian

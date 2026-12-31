@@ -1,0 +1,712 @@
+package tlsutil
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/acme"
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+const (
+	defaultACMEDirectory = acme.LetsEncryptURL
+	defaultRenewBefore   = 30 * 24 * time.Hour
+)
+
+// ACMEOptions configures built-in pure-Go RFC 8555 automatic certificate issuance and renewal.
+type ACMEOptions struct {
+	Mode             string            // "http" or "dns"
+	Domains          []string          // SAN domains (e.g. ["jp1.example.com"] or ["*.example.com"])
+	KeyLength        string            // "ec-256" (default), "ec-384", "2048", "4096"
+	Email            string            // optional ACME contact email
+	CertDir          string            // persistent storage dir (default /var/lib/xiaov2b-node/certs)
+	HTTPListen       string            // temporary HTTP-01 listen addr (default ":80")
+	DNSProvider      string            // e.g. "cloudflare" when Mode == "dns"
+	DNSEnv           map[string]string // credentials for DNS-01 provider
+	DirectoryURL     string            // optional override (defaults to Let's Encrypt production)
+	HTTPClient       *http.Client      // optional override (for tests)
+	DNSProviderImpl  DNSProvider       // optional pre-built provider (for tests)
+	DNSPropTimeout   time.Duration     // DNS-01 propagation wait timeout (default 60s)
+	DNSCheckServer   string            // DNS server to verify TXT propagation (default "1.1.1.1:53"); "skip" disables lookup
+	Logger           *slog.Logger
+}
+
+// CertInfo summarizes a stored certificate's validity for CLI diagnostics (xnode cert).
+type CertInfo struct {
+	Domain    string
+	CertPath  string
+	KeyPath   string
+	Subject   string
+	Issuer    string
+	NotAfter  time.Time
+	DaysLeft  int
+	Exists    bool
+	ParseErr  string
+}
+
+// ACMEManager manages issuance, atomic PEM persistence, hot GetCertificate serving,
+// and background renewal (30 days before expiry) with ZERO node downtime.
+type ACMEManager struct {
+	opts       ACMEOptions
+	primary    string
+	certPath   string
+	keyPath    string
+	acctPath   string
+	logger     *slog.Logger
+	activeCert atomic.Pointer[tls.Certificate]
+	renewMu    sync.Mutex
+}
+
+// NormalizeKeyLength validates and canonicalizes soga-style cert_key_length values.
+func NormalizeKeyLength(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "ec-256", "ec256", "p256", "256":
+		return "ec-256", nil
+	case "ec-384", "ec384", "p384", "384":
+		return "ec-384", nil
+	case "2048", "rsa-2048", "rsa2048":
+		return "2048", nil
+	case "4096", "rsa-4096", "rsa4096":
+		return "4096", nil
+	default:
+		return "", fmt.Errorf("unsupported cert_key_length %q (supported: ec-256, ec-384, 2048, 4096)", s)
+	}
+}
+
+// ParseDomains splits a comma-separated cert_domain string into cleaned lowercase domains.
+func ParseDomains(raw string) []string {
+	raw = strings.ReplaceAll(raw, "，", ",")
+	var out []string
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		d := strings.ToLower(strings.TrimSpace(part))
+		d = strings.TrimSuffix(d, ".")
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
+// CertPathsForDomain returns deterministic PEM storage paths inside certDir for primaryDomain.
+func CertPathsForDomain(certDir, primaryDomain string) (certPath, keyPath string) {
+	if strings.TrimSpace(certDir) == "" {
+		certDir = "/var/lib/xiaov2b-node/certs"
+	}
+	safe := strings.NewReplacer("*", "_wildcard_", "/", "_", "\\", "_", ":", "_").Replace(strings.ToLower(strings.TrimSpace(primaryDomain)))
+	if safe == "" {
+		safe = "default"
+	}
+	dir := filepath.Join(certDir, safe)
+	return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
+}
+
+// InspectStoredCert reads a stored certificate for status display without triggering issuance.
+func InspectStoredCert(certDir, primaryDomain string) CertInfo {
+	cp, kp := CertPathsForDomain(certDir, primaryDomain)
+	info := CertInfo{
+		Domain:   primaryDomain,
+		CertPath: cp,
+		KeyPath:  kp,
+	}
+	raw, err := os.ReadFile(cp)
+	if err != nil {
+		return info
+	}
+	info.Exists = true
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		info.ParseErr = "invalid PEM"
+		return info
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		info.ParseErr = err.Error()
+		return info
+	}
+	info.Subject = leaf.Subject.CommonName
+	info.Issuer = leaf.Issuer.CommonName
+	info.NotAfter = leaf.NotAfter
+	info.DaysLeft = int(time.Until(leaf.NotAfter).Hours() / 24)
+	return info
+}
+
+// NewACMEManager validates ACME options and prepares storage paths.
+func NewACMEManager(opts ACMEOptions) (*ACMEManager, error) {
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode != "http" && mode != "dns" {
+		return nil, fmt.Errorf("invalid ACME cert_mode %q (expected http or dns)", opts.Mode)
+	}
+	if len(opts.Domains) == 0 {
+		return nil, errors.New("ACME cert_domain is empty (set cert_domain, sni, or panel server_name)")
+	}
+	if mode == "http" {
+		for _, d := range opts.Domains {
+			if strings.HasPrefix(d, "*.") {
+				return nil, fmt.Errorf("wildcard domain %q requires cert_mode=dns (HTTP-01 does not support wildcards)", d)
+			}
+		}
+	}
+	kl, err := NormalizeKeyLength(opts.KeyLength)
+	if err != nil {
+		return nil, err
+	}
+	opts.Mode = mode
+	opts.KeyLength = kl
+	if strings.TrimSpace(opts.CertDir) == "" {
+		opts.CertDir = "/var/lib/xiaov2b-node/certs"
+	}
+	if strings.TrimSpace(opts.HTTPListen) == "" {
+		opts.HTTPListen = ":80"
+	}
+	if strings.TrimSpace(opts.DirectoryURL) == "" {
+		opts.DirectoryURL = defaultACMEDirectory
+	}
+	if opts.DNSPropTimeout <= 0 {
+		opts.DNSPropTimeout = 60 * time.Second
+	}
+	if opts.DNSCheckServer == "" {
+		opts.DNSCheckServer = "1.1.1.1:53"
+	}
+	if mode == "dns" && opts.DNSProviderImpl == nil {
+		prov, err := NewDNSProvider(opts.DNSProvider, opts.DNSEnv)
+		if err != nil {
+			return nil, err
+		}
+		opts.DNSProviderImpl = prov
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	primary := opts.Domains[0]
+	cp, kp := CertPathsForDomain(opts.CertDir, primary)
+	return &ACMEManager{
+		opts:     opts,
+		primary:  primary,
+		certPath: cp,
+		keyPath:  kp,
+		acctPath: filepath.Join(opts.CertDir, "account.key"),
+		logger:   logger.With("component", "acme", "mode", mode, "domain", primary),
+	}, nil
+}
+
+// GetCertificate implements tls.Config.GetCertificate with lock-free atomic pointer read.
+func (m *ACMEManager) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	c := m.activeCert.Load()
+	if c == nil {
+		return nil, errors.New("ACME certificate not loaded")
+	}
+	return c, nil
+}
+
+// EnsureCert loads a valid cached PEM certificate if >30d remain, otherwise obtains a new one via ACME.
+func (m *ACMEManager) EnsureCert(ctx context.Context) error {
+	m.renewMu.Lock()
+	defer m.renewMu.Unlock()
+
+	if cert, leaf, ok := m.loadValidDiskCert(); ok {
+		m.activeCert.Store(cert)
+		if time.Until(leaf.NotAfter) > defaultRenewBefore {
+			m.logger.Info("loaded valid cached ACME certificate",
+				"expires", leaf.NotAfter.Format(time.RFC3339),
+				"days_left", int(time.Until(leaf.NotAfter).Hours()/24),
+			)
+			return nil
+		}
+		m.logger.Info("cached ACME certificate nearing expiry, renewing",
+			"expires", leaf.NotAfter.Format(time.RFC3339),
+		)
+	}
+
+	cert, leaf, err := m.obtainAndSave(ctx)
+	if err != nil {
+		// If we already loaded a still-valid cert (<30d left), keep serving it instead of failing boot!
+		if m.activeCert.Load() != nil {
+			m.logger.Warn("ACME renewal failed, continuing with existing valid certificate", "err", err)
+			return nil
+		}
+		return err
+	}
+	m.activeCert.Store(cert)
+	m.logger.Info("ACME certificate issued and activated",
+		"key_length", m.opts.KeyLength,
+		"expires", leaf.NotAfter.Format(time.RFC3339),
+	)
+	return nil
+}
+
+// StartRenewLoop checks certificate validity every 12h and hot-renews seamlessly 30 days before expiry.
+func (m *ACMEManager) StartRenewLoop(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(12 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				renewCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				if err := m.EnsureCert(renewCtx); err != nil && ctx.Err() == nil {
+					m.logger.Warn("background ACME renewal check failed", "err", err)
+				}
+				cancel()
+			}
+		}
+	}()
+}
+
+func (m *ACMEManager) loadValidDiskCert() (*tls.Certificate, *x509.Certificate, bool) {
+	cert, err := tls.LoadX509KeyPair(m.certPath, m.keyPath)
+	if err != nil || len(cert.Certificate) == 0 {
+		return nil, nil, false
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, nil, false
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return nil, nil, false
+	}
+	for _, dom := range m.opts.Domains {
+		if err := leaf.VerifyHostname(strings.TrimPrefix(dom, "*.")); err != nil {
+			// Check exact wildcard match in DNSNames
+			matched := false
+			for _, san := range leaf.DNSNames {
+				if strings.EqualFold(san, dom) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil, nil, false
+			}
+		}
+	}
+	cert.Leaf = leaf
+	return &cert, leaf, true
+}
+
+func (m *ACMEManager) obtainAndSave(ctx context.Context) (*tls.Certificate, *x509.Certificate, error) {
+	if err := os.MkdirAll(filepath.Dir(m.certPath), 0o750); err != nil {
+		return nil, nil, fmt.Errorf("mkdir cert dir: %w", err)
+	}
+	acctKey, err := m.loadOrCreateAccountKey()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	client := &acme.Client{
+		Key:          acctKey,
+		DirectoryURL: m.opts.DirectoryURL,
+		HTTPClient:   m.opts.HTTPClient,
+	}
+
+	acct := &acme.Account{}
+	if email := strings.TrimSpace(m.opts.Email); email != "" {
+		acct.Contact = []string{"mailto:" + email}
+	}
+	if _, err := client.Register(ctx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
+		return nil, nil, fmt.Errorf("acme register account: %w", err)
+	}
+
+	order, err := client.AuthorizeOrder(ctx, acme.DomainIDs(m.opts.Domains...))
+	if err != nil {
+		return nil, nil, fmt.Errorf("acme authorize order: %w", err)
+	}
+
+	for _, authzURL := range order.AuthzURLs {
+		authz, err := client.GetAuthorization(ctx, authzURL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("acme get authz: %w", err)
+		}
+		if authz.Status == acme.StatusValid {
+			continue
+		}
+		if err := m.solveAuthz(ctx, client, authz); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	order, err = client.WaitOrder(ctx, order.URI)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acme wait order: %w", err)
+	}
+
+	certSigner, keyPEM, err := generateCertKey(m.opts.KeyLength)
+	if err != nil {
+		return nil, nil, err
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: m.primary},
+		DNSNames: m.opts.Domains,
+	}, certSigner)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create CSR: %w", err)
+	}
+
+	derChain, _, err := client.CreateOrderCert(ctx, order.FinalizeURL, csrDER, true)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acme finalize cert: %w", err)
+	}
+	if len(derChain) == 0 {
+		return nil, nil, errors.New("acme returned empty certificate chain")
+	}
+
+	var certPEM bytes.Buffer
+	for _, der := range derChain {
+		if err := pem.Encode(&certPEM, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := atomicWriteFile(m.keyPath, keyPEM, 0o600); err != nil {
+		return nil, nil, fmt.Errorf("write privkey: %w", err)
+	}
+	if err := atomicWriteFile(m.certPath, certPEM.Bytes(), 0o644); err != nil {
+		return nil, nil, fmt.Errorf("write fullchain: %w", err)
+	}
+
+	tlsCert, err := tls.X509KeyPair(certPEM.Bytes(), keyPEM)
+	if err != nil {
+		return nil, nil, fmt.Errorf("verify issued keypair: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
+	if err != nil {
+		return nil, nil, err
+	}
+	tlsCert.Leaf = leaf
+	return &tlsCert, leaf, nil
+}
+
+func (m *ACMEManager) solveAuthz(ctx context.Context, client *acme.Client, authz *acme.Authorization) error {
+	wantType := "http-01"
+	if m.opts.Mode == "dns" {
+		wantType = "dns-01"
+	}
+	var chal *acme.Challenge
+	for _, c := range authz.Challenges {
+		if c.Type == wantType {
+			chal = c
+			break
+		}
+	}
+	if chal == nil {
+		return fmt.Errorf("acme server did not offer %s challenge for %s", wantType, authz.Identifier.Value)
+	}
+
+	if wantType == "http-01" {
+		respBody, err := client.HTTP01ChallengeResponse(chal.Token)
+		if err != nil {
+			return err
+		}
+		chalPath := client.HTTP01ChallengePath(chal.Token)
+		release, err := acquireHTTP01Route(m.opts.HTTPListen, chalPath, respBody)
+		if err != nil {
+			return fmt.Errorf("bind HTTP-01 listener %s: %w", m.opts.HTTPListen, err)
+		}
+		defer release()
+
+		if _, err := client.Accept(ctx, chal); err != nil {
+			return fmt.Errorf("acme accept http-01: %w", err)
+		}
+		if _, err := client.WaitAuthorization(ctx, authz.URI); err != nil {
+			return fmt.Errorf("acme http-01 validation failed for %s: %w", authz.Identifier.Value, err)
+		}
+		return nil
+	}
+
+	// DNS-01 challenge
+	txtVal, err := client.DNS01ChallengeRecord(chal.Token)
+	if err != nil {
+		return err
+	}
+	fqdn := "_acme-challenge." + strings.TrimPrefix(strings.TrimSuffix(authz.Identifier.Value, "."), "*.")
+	cleanup, err := m.opts.DNSProviderImpl.Present(ctx, fqdn, txtVal)
+	if err != nil {
+		return fmt.Errorf("dns-01 present %s: %w", fqdn, err)
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = cleanup(cleanCtx)
+		cancel()
+	}()
+
+	if !strings.EqualFold(m.opts.DNSCheckServer, "skip") {
+		waitForDNSPropagation(ctx, m.opts.DNSCheckServer, fqdn, txtVal, m.opts.DNSPropTimeout)
+	}
+
+	if _, err := client.Accept(ctx, chal); err != nil {
+		return fmt.Errorf("acme accept dns-01: %w", err)
+	}
+	if _, err := client.WaitAuthorization(ctx, authz.URI); err != nil {
+		return fmt.Errorf("acme dns-01 validation failed for %s: %w", authz.Identifier.Value, err)
+	}
+	return nil
+}
+
+func (m *ACMEManager) loadOrCreateAccountKey() (crypto.Signer, error) {
+	if raw, err := os.ReadFile(m.acctPath); err == nil {
+		if blk, _ := pem.Decode(raw); blk != nil {
+			if k, err := x509.ParseECPrivateKey(blk.Bytes); err == nil {
+				return k, nil
+			}
+			if k, err := x509.ParsePKCS8PrivateKey(blk.Bytes); err == nil {
+				if signer, ok := k.(crypto.Signer); ok {
+					return signer, nil
+				}
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(m.acctPath), 0o750); err != nil {
+		return nil, err
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	if err := atomicWriteFile(m.acctPath, pemBytes, 0o600); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func generateCertKey(keyLength string) (crypto.Signer, []byte, error) {
+	switch keyLength {
+	case "ec-256", "":
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			return nil, nil, err
+		}
+		return k, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+	case "ec-384":
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			return nil, nil, err
+		}
+		return k, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+	case "2048":
+		k, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return nil, nil, err
+		}
+		return k, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}), nil
+	case "4096":
+		k, err := rsa.GenerateKey(rand.Reader, 4096)
+		if err != nil {
+			return nil, nil, err
+		}
+		return k, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(k)}), nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported cert_key_length %q", keyLength)
+	}
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-cert-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// --- Shared temporary HTTP-01 listener registry (safe across multi-node configs!) ---
+
+type http01Slot struct {
+	srv    *http.Server
+	ln     net.Listener
+	routes map[string]string
+	refs   int
+}
+
+var (
+	http01Mu    sync.Mutex
+	http01Slots = make(map[string]*http01Slot)
+)
+
+func acquireHTTP01Route(listenAddr, path, body string) (func(), error) {
+	http01Mu.Lock()
+	defer http01Mu.Unlock()
+
+	slot, ok := http01Slots[listenAddr]
+	if !ok {
+		ln, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			return nil, err
+		}
+		slot = &http01Slot{
+			ln:     ln,
+			routes: make(map[string]string),
+		}
+		slot.srv = &http.Server{
+			ReadHeaderTimeout: 10 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http01Mu.Lock()
+				val, exists := slot.routes[r.URL.Path]
+				http01Mu.Unlock()
+				if !exists {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte(val))
+			}),
+		}
+		http01Slots[listenAddr] = slot
+		go func() { _ = slot.srv.Serve(ln) }()
+	}
+	slot.routes[path] = body
+	slot.refs++
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			http01Mu.Lock()
+			delete(slot.routes, path)
+			slot.refs--
+			var srvToClose *http.Server
+			if slot.refs <= 0 {
+				delete(http01Slots, listenAddr)
+				srvToClose = slot.srv
+			}
+			http01Mu.Unlock()
+			if srvToClose != nil {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = srvToClose.Shutdown(shutCtx)
+				cancel()
+			}
+		})
+	}, nil
+}
+
+// waitForDNSPropagation polls a public UDP DNS resolver until the expected TXT record appears
+// or timeout expires (non-fatal fallback so Let's Encrypt still checks authoritative NS).
+func waitForDNSPropagation(ctx context.Context, dnsServer, fqdn, wantVal string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if queryTXTHasValue(dnsServer, fqdn, wantVal) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func queryTXTHasValue(server, fqdn, wantVal string) bool {
+	if !strings.HasSuffix(fqdn, ".") {
+		fqdn += "."
+	}
+	name, err := dnsmessage.NewName(fqdn)
+	if err != nil {
+		return false
+	}
+	var b dnsmessage.Builder
+	b.EnableCompression()
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 0x4242, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{
+			Name:  name,
+			Type:  dnsmessage.TypeTXT,
+			Class: dnsmessage.ClassINET,
+		}},
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		return false
+	}
+	_ = b
+
+	conn, err := net.DialTimeout("udp", server, 3*time.Second)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write(packed); err != nil {
+		return false
+	}
+	respBuf := make([]byte, 4096)
+	n, err := conn.Read(respBuf)
+	if err != nil {
+		return false
+	}
+	var p dnsmessage.Parser
+	if _, err := p.Start(respBuf[:n]); err != nil {
+		return false
+	}
+	_ = p.SkipAllQuestions()
+	for {
+		hdr, err := p.AnswerHeader()
+		if err != nil {
+			break
+		}
+		if hdr.Type == dnsmessage.TypeTXT {
+			rec, err := p.TXTResource()
+			if err == nil && strings.Join(rec.TXT, "") == wantVal {
+				return true
+			}
+		} else {
+			_ = p.SkipAnswer()
+		}
+	}
+	return false
+}

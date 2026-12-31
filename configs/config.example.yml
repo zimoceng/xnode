@@ -1,0 +1,268 @@
+# ==============================================================================
+# xiaov2b-node 完整生产配置示例 (Zero sing-box / Zero sagernet / 6 协议原生 Go)
+# ==============================================================================
+# 使用方式：
+#   1. 复制为 /etc/xiaov2b-node/config.yml 后，按下方协议块修改必填项
+#   2. 离线校验配置:   xnode check       (或 xiaov2b-node -check -c /etc/xiaov2b-node/config.yml)
+#   3. 查看自动证书:   xnode cert        (查看 Let's Encrypt 证书颁发者、到期时间与剩余天数)
+#   4. 生成REALITY密钥: xnode reality-key (免装 Xray，一键生成 PrivateKey / PublicKey / ShortID)
+#   5. 测试DNS解锁:    xnode dns-test netflix.com
+#   6. 配置Hy2端口跳跃: xnode porthop 20000-30000 <面板监听端口>
+#
+# ======================== 6 大协议 × 配套组件选型速查 ========================
+# | 协议 (node_type)  | 需要证书? | 推荐 cert_mode          | 关键配套项 / 注意事项 |
+# | :---              | :---     | :---                    | :--- |
+# | vless (REALITY)   | 否       | reality                 | 面板选 TCP + 加密无 + xtls-rprx-vision；支持本机 reality: 覆盖 |
+# | vless (TLS)       | 是       | http 或 dns (Cloudflare) | 面板选 TCP + 加密无 + xtls-rprx-vision；fallback_addr: builtin |
+# | anytls            | 是       | http / dns / selfsigned | 支持单 TLS 多路复用 + UoT v2；fallback_addr: builtin |
+# | hysteria2         | 是       | selfsigned / http / dns | 原生 Salamander 混淆 + 单用户精确限速；可选 xnode porthop |
+# | mieru             | 否       | (留空，内置加密)         | 强依赖 NTP=yes (时钟偏差<4分钟) + BBR/FQ；可设 mtu: 1400 |
+# | shadowsocks       | 否       | (留空，SS-2022 AEAD)    | 面板自动下发 cipher/server_key，零额外组件 |
+# | trojan            | 是       | http / dns / file       | 支持 TCP/UDP + fallback_addr: builtin (HTTP/2 + HTTP/1.1 伪装) |
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. 日志设置
+# ------------------------------------------------------------------------------
+log:
+  # 日志级别: debug | info | warn | error
+  # 生产环境强烈建议 warn（彻底避免高并发下刷爆 journald 磁盘）；首次排障可临时改为 info
+  level: warn
+  # 输出格式: text | json
+  format: text
+
+# ------------------------------------------------------------------------------
+# 2. 持久化目录（systemd Unit 通过 StateDirectory=xiaov2b-node 自动赋予写权限）
+# ------------------------------------------------------------------------------
+# 面板宕机 (5xx / Cloudflare 522) 时的本地冷启动快照目录（文件权限 0600，重启秒级自愈）
+cache_dir: /var/lib/xiaov2b-node/cache
+# 自动申请的 Let's Encrypt 证书与账户私钥持久化目录（到期前 30 天后台零停机热续签）
+cert_dir: /var/lib/xiaov2b-node/certs
+
+# ------------------------------------------------------------------------------
+# 3. 运行时内存与并发护栏（防止小内存 VPS OOM 或异常扫描打爆句柄）
+# ------------------------------------------------------------------------------
+runtime:
+  # Go 软内存上限，建议按机器内存配置：
+  #   1C1G -> 320MiB | 1C2G -> 512MiB | 2C4G -> 640MiB~768MiB
+  gomemlimit: 512MiB
+  # GC 触发比例（默认 80 兼顾低延迟与低内存）
+  gogc: 80
+  # 单进程最大总连接数上限
+  max_conns: 8192
+  # 单用户最大并发连接数上限
+  max_conns_per_user: 256
+  # 单用户最大并发 UDP NAT 会话数上限
+  max_udp_sessions_per_user: 64
+  # 协议握手超时（防止慢速连接扫描占坑）
+  handshake_timeout: 10s
+  # 可选：性能诊断 pprof 监听地址（安全限制：仅允许回环地址 127.0.0.1 / [::1]，禁止公网暴露）
+  # pprof_listen: "127.0.0.1:6060"
+
+# ------------------------------------------------------------------------------
+# 4. 出站 DNS 与流媒体 / AI 分流解锁配置
+# ------------------------------------------------------------------------------
+dns:
+  # 解析策略:
+  #   prefer_ipv4 (推荐：优先 IPv4，无 IPv4 时回退 IPv6)
+  #   prefer_ipv6 | ipv4_only | system
+  strategy: prefer_ipv4
+  # 默认上游 UDP DNS 服务器（未命中下方 unlock_rules 时使用）
+  servers:
+    - "1.1.1.1:53"
+    - "8.8.8.8:53"
+  # 上游 TTL 钳位区间与 NXDOMAIN 负缓存时长（遵循上游真实 TTL，不僵死缓存）
+  min_ttl: 30s
+  max_ttl: 300s
+  negative_ttl: 15s
+  timeout: 5s
+  # 【可选】域名分流 DNS 解锁（按从上到下顺序优先匹配；修改 rule_files 后约 10 秒自动热加载，无需重启）
+  # 可直接运行 `xnode dns-test netflix.com` 验证是否命中指定解锁 DNS！
+  # unlock_rules:
+  #   - name: "streaming-unlock"
+  #     dns: "10.0.0.53:53"              # 替换为你的流媒体解锁 DNS 服务器 IP:Port
+  #     # strategy: ipv4_only            # 可选：针对该解锁组单独覆盖 IPv4/IPv6 策略
+  #     rule_files:                      # 支持 Clash/Mihomo 规则语法与纯域名列表
+  #       - "/etc/xiaov2b-node/rules/streaming.example.list"
+  #   - name: "ai-unlock"
+  #     dns: "10.0.0.54:53"              # 替换为你的 AI 解锁 DNS 服务器 IP:Port
+  #     domain_suffix:                   # 后缀匹配（同时匹配主域名和所有子域名）
+  #       - "openai.com"
+  #       - "chatgpt.com"
+  #       - "claude.ai"
+  #       - "anthropic.com"
+  #     domains: []                      # 精确完整域名匹配
+  #     domain_keyword: []               # 关键词包含匹配
+  #     domain_regex: []                 # 正则匹配（最多 64 条）
+
+# ------------------------------------------------------------------------------
+# 5. 安全审计与防滥用策略（所有节点默认继承，也可在单节点内覆盖）
+# ------------------------------------------------------------------------------
+audit:
+  # 启用首包 TLS SNI / HTTP Host 嗅探（防止客户端本地解析仅发裸 IP 绕过域名封禁）
+  sniff: true
+  # 拦截内网/保留段 IP（全量 Bogon + IPv4-mapped IPv6 Post-DNS SSRF 防护，强烈建议保持 true）
+  block_private_ip: true
+  # 拦截明文 BitTorrent / HTTP Tracker / DHT 协议（防止 VPS 因 BT 版权投诉被封机）
+  block_bt: true
+  # 本地黑名单（自动与面板下发的 UniProxy 路由屏蔽规则合并，互不覆盖）
+  block_domains: []
+  block_suffixes:
+    - "torrent.example.invalid"
+  block_keywords: []
+  block_regex: []
+  # rule_files:
+  #   - "/etc/xiaov2b-node/rules/audit-block.list"
+
+# ------------------------------------------------------------------------------
+# 6. 【可选】链式出站（把指定流媒体/特定网站流量经由外部家宽 SOCKS5 代理转发）
+# ------------------------------------------------------------------------------
+# outbounds:
+#   - name: "residential-jp"
+#     type: "socks5"                     # 支持 RFC 1928 + RFC 1929 用户名密码认证
+#     address: "198.51.100.10:1080"      # 外部 SOCKS5 落地机地址:端口
+#     username: "proxy_user"             # 无鉴权可留空
+#     password: "REPLACE_WITH_SOCKS5_PASSWORD"
+#     domain_suffix:
+#       - "dmm.co.jp"
+#       - "abema.tv"
+#     # domains: []
+#     # domain_keyword: []
+#     # rule_files: []
+
+# ==============================================================================
+# 7. 节点对接区 (nodes)
+# ==============================================================================
+# 说明：
+#   - 单进程可同时配置多个节点、混跑多种协议，各节点用户表、限速、设备数与流量账单完全隔离。
+#   - 同面板同协议多节点支持 soga 风格简写：node_id: "39,37,38"（自动按面板端口分别监听）。
+#   - 面板参数自动同步：监听端口、用户列表、限速、设备限制、SS-2022 密钥、Hysteria2 混淆等均从面板自动拉取。
+#   - 按需保留/取消注释下方对应协议块，修改 panel_url / panel_token / node_id 即可！
+# ==============================================================================
+nodes:
+  # ----------------------------------------------------------------------------
+  # 【场景 1A】VLESS + Vision + REALITY（推荐主力方案：免申请证书、自带目标站偷取伪装）
+  # 面板端填写要点: 安全性=REALITY | 传输协议=TCP | 加密方式=无 | XTLS流控算法=xtls-rprx-vision
+  # ----------------------------------------------------------------------------
+  - name: "vless-reality"              # 节点自定义标识名（显示在日志与 xnode 仪表盘）
+    panel_url: "https://panel.example.com" # 【必填】面板地址（xiaoV2b / V2Board / Xboard）
+    panel_token: "REPLACE_WITH_YOUR_TOKEN" # 【必填】面板后端通信密钥
+    node_id: "1"                       # 【必填】面板节点 ID；同面板多节点可写 "1,2,3"
+    node_type: "vless"                 # 【必填】协议: vless | anytls | hysteria2 | mieru | shadowsocks | trojan
+    report_mode: "auto"                # 上报协议: auto (自动探测 v1/v2) | v1 | v2
+    pull_interval: 60                  # 拉取用户/配置周期（秒，留空或 0 跟随面板）
+    push_interval: 60                  # 上报流量/在线 IP 周期（秒，留空或 0 跟随面板）
+    cert_mode: "reality"               # REALITY 模式，无需域名与 TLS 证书
+    flow: "xtls-rprx-vision"           # Vision 零拷贝流控（自动兼容 Mihomo/Xray XUDP cmd=0x03）
+    # 【可选】若面板后台已填好 REALITY 参数，下面整个 reality 块保持注释即可自动跟随面板；
+    # 若面板未下发私钥/目标站，或希望在本机覆盖 REALITY 配置，取消注释并用 `xnode reality-key` 生成密钥：
+    # reality:
+    #   dest: "gateway.icloud.com:443" # 偷取证书的真实 TLS 1.3 目标站（域名:端口）
+    #   server_names:                  # 允许客户端握手使用的 SNI 白名单
+    #     - "gateway.icloud.com"
+    #   private_key: "REPLACE_WITH_XNODE_REALITY_PRIVATE_KEY"
+    #   short_ids:                     # 允许的 ShortID 列表（16位以内十六进制，留空 "" 表示允许空 ShortID）
+    #     - "a1b2c3d4"
+    #   xver: 0                        # 向 dest 发送 PROXY protocol 版本 (0=关闭 / 1 / 2)
+    #   max_time_diff: 300000          # 允许客户端时钟偏差毫秒（默认 300000 = 5 分钟）
+    tcp_idle_timeout: 5m               # TCP 空闲断开超时
+    udp_idle_timeout: 2m               # UDP/XUDP NAT 空闲回收超时
+    block_private_ip: true             # 是否启用内网 SSRF 防护（默认继承 audit.block_private_ip）
+    block_bt: true                     # 是否启用明文 BT/DHT 拦截（默认继承 audit.block_bt）
+    enforce_device_limit: true         # 是否启用跨节点全局在线设备数限制 (alivelist)
+
+  # ----------------------------------------------------------------------------
+  # 【场景 1B】VLESS + Vision + TLS（内置纯 Go 自动申请证书 + HTTP/2 & HTTP/1.1 伪装回落）
+  # 面板端填写要点: 节点地址=已解析到本机的域名(关闭CF小黄云) | 安全性=TLS | 传输协议=TCP
+  #               加密方式=无 | XTLS流控算法=xtls-rprx-vision
+  # ----------------------------------------------------------------------------
+  # - name: "vless-tls-auto"
+  #   panel_url: "https://panel.example.com"
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: "2"
+  #   node_type: "vless"
+  #   flow: "xtls-rprx-vision"
+  #   # --- 自动证书配置 ---
+  #   # cert_mode:
+  #   #   "http" -> HTTP-01 自动申请（首次启动临时监听 80 端口，签发完立即释放，需 80 端口公网可达且关闭 CF 代理）
+  #   #   "dns"  -> DNS-01 自动申请（无需 80 端口，支持泛域名 *.example.com，需配置下方 dns_provider 与 dns_env）
+  #   #   "file" -> 手工已有 PEM 证书（需填 cert_file 与 key_file，修改文件自动热重载）
+  #   #   "selfsigned" -> 内存自签证书（仅测试用，客户端需开 allow_insecure）
+  #   cert_mode: "http"
+  #   cert_domain: "jp1.example.com"   # 证书域名（留空时自动复用面板 server_name / host；多域名用逗号分隔）
+  #   cert_key_length: "ec-256"        # 密钥类型: ec-256 (默认推荐) | ec-384 | 2048 | 4096
+  #   dns_provider: "cloudflare"       # cert_mode=dns 时生效（http 模式下会自动忽略）
+  #   # dns_env:                       # cert_mode=dns + cloudflare 时取消注释并填入最小权限 Zone:DNS:Edit Token
+  #   #   CF_DNS_API_TOKEN: "REPLACE_WITH_CF_API_TOKEN"
+  #   #   # 或使用传统 Global Key（二选一）：
+  #   #   # CF_API_EMAIL: "you@example.com"
+  #   #   # CF_API_KEY: "REPLACE_WITH_CF_GLOBAL_KEY"
+  #   # acme_email: "ops@example.com"  # 可选：接收 Let's Encrypt 到期通知邮箱
+  #   # acme_http_listen: ":80"        # 可选：HTTP-01 临时监听地址，默认 :80
+  #   # 未授权 HTTPS 主动探测回落：
+  #   #   "builtin"     -> 零 Nginx 内置伪装，自动按 ALPN 响应真实 HTTP/2 或 HTTP/1.1 的 nginx 404 页面
+  #   #   "127.0.0.1:80"-> 透明转发给本机已安装的 Nginx / Caddy 伪装站点
+  #   fallback_addr: "builtin"
+
+  # ----------------------------------------------------------------------------
+  # 【场景 2】AnyTLS v2（纯 Go 多路复用 + UDP-over-TCP v2 + 自动证书 + 伪装回落）
+  # ----------------------------------------------------------------------------
+  # - name: "anytls-main"
+  #   panel_url: "https://panel.example.com"
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: "3"
+  #   node_type: "anytls"
+  #   cert_mode: "dns"                 # 推荐 http / dns / file；若面板勾选允许不安全也可设 selfsigned
+  #   cert_domain: "any.example.com"
+  #   cert_key_length: "ec-256"
+  #   dns_provider: "cloudflare"
+  #   dns_env:
+  #     CF_DNS_API_TOKEN: "REPLACE_WITH_CF_API_TOKEN"
+  #   fallback_addr: "builtin"
+
+  # ----------------------------------------------------------------------------
+  # 【场景 3】Hysteria2（官方 core/v2 v2.14.1 + Salamander 混淆 + 单用户精确限速与踢线）
+  # ----------------------------------------------------------------------------
+  # - name: "hy2-main"
+  #   panel_url: "https://panel.example.com"
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: "4"
+  #   node_type: "hysteria2"
+  #   cert_mode: "selfsigned"          # selfsigned | http | dns | file
+  #   sni: "hy2.example.com"           # 自签或证书域名（使用 http/dns 时建议直接填 cert_domain）
+  #   # obfs_password: ""              # 留空自动跟随面板下发的 Salamander 混淆密码
+  #   # 若面板启用了 UDP 端口跳跃，节点启动后执行: xnode porthop 20000-30000 <面板服务端口>
+
+  # ----------------------------------------------------------------------------
+  # 【场景 4】Mieru v3（官方嵌入式引擎，零重启热更新；强依赖宿主机 NTP=yes 与 BBR/FQ）
+  # ----------------------------------------------------------------------------
+  # - name: "mieru-main"
+  #   panel_url: "https://panel.example.com"
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: "5,6"                   # 支持逗号多节点展开
+  #   node_type: "mieru"
+  #   transport_override: ""           # 留空跟随面板；可强制覆盖为 TCP | UDP | BOTH
+  #   mtu: 1400                        # 推荐 1400（范围 1280~1500）
+  #   # port_range_override: ""        # 单节点可选端口段覆盖（多节点展开时禁止填写）
+
+  # ----------------------------------------------------------------------------
+  # 【场景 5】Shadowsocks 2022（纯 Go SIP022 aes-128/256-gcm + Salt 抗重放，零额外组件）
+  # ----------------------------------------------------------------------------
+  # - name: "ss2022-main"
+  #   panel_url: "https://panel.example.com"
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: "7"
+  #   node_type: "shadowsocks"         # cipher 与 server_key 全自动从面板拉取
+
+  # ----------------------------------------------------------------------------
+  # 【场景 6】Trojan（纯 Go TLS + TCP/UDP Associate + 自动证书 + 伪装回落）
+  # ----------------------------------------------------------------------------
+  # - name: "trojan-main"
+  #   panel_url: "https://panel.example.com"
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: "8"
+  #   node_type: "trojan"
+  #   cert_mode: "http"                # http | dns | file | selfsigned
+  #   cert_domain: "tr.example.com"
+  #   cert_key_length: "ec-256"
+  #   fallback_addr: "builtin"         # 推荐 builtin 或 127.0.0.1:80
