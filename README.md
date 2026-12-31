@@ -27,11 +27,7 @@
 ## 快速安装
 
 ```bash
-installer=$(mktemp) &&
-trap 'rm -f -- "$installer"' EXIT &&
-curl -qfsSL --proto '=https' -o "$installer" \
-  'https://raw.githubusercontent.com/zimoceng/xnode/main/scripts/install.sh' &&
-bash "$installer"
+bash <(curl -fsSL https://raw.githubusercontent.com/zimoceng/xnode/main/scripts/install.sh)
 ```
 
 安装完成后，在终端直接输入 `xnode` 即可打开交互控制面板，或使用快捷子命令：
