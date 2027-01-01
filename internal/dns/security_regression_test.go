@@ -332,3 +332,138 @@ func TestM8_ResolveAllDualStackQueriesBothFamilies(t *testing.T) {
 		t.Fatalf("L-1 REGRESSION: orderIPs(system) altered OS order: got=%v", ordered)
 	}
 }
+
+// M-1 (v1.1.3 review): With global dns.strategy="system", matched unlock rules MUST STILL query
+// their dedicated unlock DNS server (both ResolveAll and ResolveAllDualStack), while unmatched
+// default queries still delegate to the OS resolver rather than dns.servers.
+func TestM1_SystemStrategyStillQueriesUnlockRuleServer(t *testing.T) {
+	var unlockACalls, unlockAAAACalls, defaultSrvCalls atomic.Int32
+
+	unlockSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := unlockSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			q := req.Questions[0]
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID: req.Header.ID, Response: true, RecursionDesired: true, RecursionAvailable: true,
+					RCode: dnsmessage.RCodeSuccess,
+				},
+				Questions: []dnsmessage.Question{q},
+			}
+			switch q.Type {
+			case dnsmessage.TypeA:
+				unlockACalls.Add(1)
+				resp.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{203, 0, 113, 77}},
+				}}
+			case dnsmessage.TypeAAAA:
+				unlockAAAACalls.Add(1)
+				resp.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77}},
+				}}
+			}
+			if wire, err := resp.Pack(); err == nil {
+				_, _ = unlockSrv.WriteToUDP(wire, addr)
+			}
+		}
+	}()
+
+	defaultSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer defaultSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, _, err := defaultSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			defaultSrvCalls.Add(1)
+		}
+	}()
+
+	router, err := NewRouter(config.DNSConfig{
+		Strategy: "system",
+		Servers:  []string{defaultSrv.LocalAddr().String()},
+		Timeout:  "2s",
+		UnlockRules: []config.DNSUnlockRule{
+			{
+				Name:         "streaming-unlock",
+				DNS:          unlockSrv.LocalAddr().String(),
+				DomainSuffix: []string{"unlock.invalid"},
+				// Strategy intentionally omitted -> inherits global "system"
+			},
+		},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ResolveAll for matched unlock domain MUST hit unlockSrv and return its A + AAAA answers!
+	ips, err := router.ResolveAll(context.Background(), "video.unlock.invalid")
+	if err != nil {
+		t.Fatalf("M-1 REGRESSION: ResolveAll failed for unlock rule under global strategy=system: %v", err)
+	}
+	if unlockACalls.Load() == 0 || unlockAAAACalls.Load() == 0 {
+		t.Fatalf("M-1 REGRESSION: unlock DNS server was not queried (A=%d AAAA=%d)", unlockACalls.Load(), unlockAAAACalls.Load())
+	}
+	sawV4, sawV6 := false, false
+	for _, ip := range ips {
+		if ip.String() == "203.0.113.77" {
+			sawV4 = true
+		}
+		if ip.String() == "2001:db8::77" {
+			sawV6 = true
+		}
+	}
+	if !sawV4 || !sawV6 {
+		t.Fatalf("M-1 REGRESSION: ResolveAll returned unexpected IPs from unlock rule: got=%v", ips)
+	}
+
+	// 2. ResolveAllDualStack for matched unlock domain MUST ALSO hit unlockSrv!
+	prevA, prevAAAA := unlockACalls.Load(), unlockAAAACalls.Load()
+	dualIPs, err := router.ResolveAllDualStack(context.Background(), "dual.unlock.invalid")
+	if err != nil {
+		t.Fatalf("M-1 REGRESSION: ResolveAllDualStack failed for unlock rule under global strategy=system: %v", err)
+	}
+	if unlockACalls.Load() <= prevA || unlockAAAACalls.Load() <= prevAAAA {
+		t.Fatalf("M-1 REGRESSION: ResolveAllDualStack bypassed unlock DNS server")
+	}
+	sawDualV4, sawDualV6 := false, false
+	for _, ip := range dualIPs {
+		if ip.String() == "203.0.113.77" {
+			sawDualV4 = true
+		}
+		if ip.String() == "2001:db8::77" {
+			sawDualV6 = true
+		}
+	}
+	if !sawDualV4 || !sawDualV6 {
+		t.Fatalf("M-1 REGRESSION: ResolveAllDualStack returned unexpected IPs: got=%v", dualIPs)
+	}
+
+	// 3. Unmatched default domain MUST still use OS resolver and NOT query defaultSrv when strategy=="system"!
+	if _, err := router.ResolveAll(context.Background(), "localhost"); err != nil {
+		t.Fatalf("default system lookup for localhost failed: %v", err)
+	}
+	if defaultSrvCalls.Load() != 0 {
+		t.Fatalf("M-8 REGRESSION: default strategy=system queried dns.servers (%d calls)", defaultSrvCalls.Load())
+	}
+}

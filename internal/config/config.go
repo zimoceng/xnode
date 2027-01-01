@@ -607,9 +607,9 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		if r.Strategy != "" {
 			r.Strategy = strings.ToLower(strings.TrimSpace(r.Strategy))
 			switch r.Strategy {
-			case "ipv4_only", "prefer_ipv4", "prefer_ipv6", "system":
+			case "ipv4_only", "prefer_ipv4", "prefer_ipv6":
 			default:
-				return fmt.Errorf("dns.unlock_rules[%d].strategy %q invalid", i, r.Strategy)
+				return fmt.Errorf("dns.unlock_rules[%d].strategy %q invalid (must be ipv4_only, prefer_ipv4, or prefer_ipv6)", i, r.Strategy)
 			}
 		}
 		if r.Name == "" {

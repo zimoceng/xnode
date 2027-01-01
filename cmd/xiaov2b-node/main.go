@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.3"
+	version   = "1.1.4"
 	buildTime = "dev"
 )
 
@@ -97,15 +97,11 @@ func main() {
 			os.Exit(1)
 		}
 		parts := make([]string, 0, len(cfg.Nodes))
-		var warnings []string
 		for _, n := range cfg.Nodes {
-			if strings.HasPrefix(strings.ToLower(n.PanelURL), "http://") {
-				warnings = append(warnings, fmt.Sprintf("WARNING: node %q uses plaintext http:// panel_url (use https:// in production)", n.Name))
-			}
 			parts = append(parts, fmt.Sprintf("%s[%s#%d]", n.Name, n.NodeType, n.NodeID))
 		}
 		fmt.Printf("config OK (%d node(s) configured: %s)\n", len(cfg.Nodes), strings.Join(parts, ", "))
-		for _, w := range warnings {
+		for _, w := range collectConfigWarnings(cfg) {
 			fmt.Fprintln(os.Stderr, w)
 		}
 		return
@@ -173,6 +169,10 @@ func main() {
 		}
 		fmt.Printf("resolved=%s\n", ip.String())
 		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(cfg.DNS.Strategy), "system") && len(cfg.DNS.Servers) > 0 {
+		logger.Warn("dns.strategy is system; configured dns.servers will be ignored for default resolution (unlock_rules still use their own dns server)", "servers", cfg.DNS.Servers)
 	}
 
 	applyRuntimeTuning(cfg.Runtime)
@@ -304,6 +304,19 @@ func main() {
 	}
 	wg.Wait()
 	logger.Info("shutdown complete")
+}
+
+func collectConfigWarnings(cfg *config.Config) []string {
+	var warnings []string
+	if strings.EqualFold(strings.TrimSpace(cfg.DNS.Strategy), "system") && len(cfg.DNS.Servers) > 0 {
+		warnings = append(warnings, fmt.Sprintf("WARNING: dns.strategy is \"system\"; configured dns.servers (%s) will be ignored for default resolution (unlock_rules still use their own dns server)", strings.Join(cfg.DNS.Servers, ", ")))
+	}
+	for _, n := range cfg.Nodes {
+		if strings.HasPrefix(strings.ToLower(n.PanelURL), "http://") {
+			warnings = append(warnings, fmt.Sprintf("WARNING: node %q uses plaintext http:// panel_url (use https:// in production)", n.Name))
+		}
+	}
+	return warnings
 }
 
 func runDeepConfigCheck(cfg *config.Config) error {

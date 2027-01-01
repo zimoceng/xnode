@@ -67,7 +67,7 @@ runtime:
 dns:
   # 解析策略:
   #   prefer_ipv4 (推荐：优先 IPv4，无 IPv4 时回退 IPv6)
-  #   prefer_ipv6 | ipv4_only | system
+  #   prefer_ipv6 | ipv4_only | system（system 表示默认解析走系统 DNS 并忽略下方 servers，但 unlock_rules 仍走各自专属解锁 DNS）
   strategy: prefer_ipv4
   # 默认上游 UDP DNS 服务器（未命中下方 unlock_rules 时使用）
   servers:
@@ -83,7 +83,7 @@ dns:
   # unlock_rules:
   #   - name: "streaming-unlock"
   #     dns: "10.0.0.53:53"              # 替换为你的流媒体解锁 DNS 服务器 IP:Port
-  #     # strategy: ipv4_only            # 可选：针对该解锁组单独覆盖 IPv4/IPv6 策略
+  #     # strategy: ipv4_only            # 可选：针对该解锁组单独覆盖策略（ipv4_only | prefer_ipv4 | prefer_ipv6）
   #     rule_files:                      # 支持 Clash/Mihomo 规则语法与纯域名列表
   #       - "/etc/xiaov2b-node/rules/streaming.example.list"
   #   - name: "ai-unlock"

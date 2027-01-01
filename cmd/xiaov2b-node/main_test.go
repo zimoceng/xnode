@@ -162,3 +162,71 @@ nodes:
 		})
 	}
 }
+
+// M-1 & L-1 (v1.1.3 review): unlock_rules must reject per-rule strategy="system", while global
+// strategy="system" with unlock_rules (empty per-rule strategy) is accepted and emits a clear warning
+// when dns.servers is also configured.
+func TestM1AndL1_SystemStrategyConfigValidationAndWarnings(t *testing.T) {
+	baseYAML := `
+dns:
+  strategy: system
+  servers:
+    - "1.1.1.1:53"
+  unlock_rules:
+    - name: "streaming"
+      dns: "10.0.0.53:53"
+      domain_suffix: ["netflix.com"]
+nodes:
+  - name: n1
+    panel_url: "https://panel.example.com"
+    panel_token: "tok"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+`
+	cfg, err := config.Parse([]byte(baseYAML))
+	if err != nil {
+		t.Fatalf("expected global dns.strategy=system with unlock_rules to parse: %v", err)
+	}
+	if err := runDeepConfigCheck(cfg); err != nil {
+		t.Fatalf("expected runDeepConfigCheck to pass: %v", err)
+	}
+	warns := collectConfigWarnings(cfg)
+	foundDNSWarn := false
+	for _, w := range warns {
+		if strings.Contains(w, "dns.strategy") && strings.Contains(w, "dns.servers") {
+			foundDNSWarn = true
+		}
+	}
+	if !foundDNSWarn {
+		t.Fatalf("L-1 REGRESSION: expected warning when dns.strategy=system with non-empty dns.servers, got %v", warns)
+	}
+
+	// No DNS warning when dns.servers is empty under strategy=system
+	noSrvYAML := strings.Replace(baseYAML, "  servers:\n    - \"1.1.1.1:53\"\n", "", 1)
+	cfgNoSrv, err := config.Parse([]byte(noSrvYAML))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if warns := collectConfigWarnings(cfgNoSrv); len(warns) != 0 {
+		t.Fatalf("expected no warnings when dns.servers is empty, got %v", warns)
+	}
+
+	// No DNS warning when dns.strategy is prefer_ipv4
+	prefV4YAML := strings.Replace(baseYAML, "strategy: system", "strategy: prefer_ipv4", 1)
+	cfgPrefV4, err := config.Parse([]byte(prefV4YAML))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if warns := collectConfigWarnings(cfgPrefV4); len(warns) != 0 {
+		t.Fatalf("expected no warnings under prefer_ipv4, got %v", warns)
+	}
+
+	// Per-rule strategy="system" MUST be rejected by config validation!
+	badRuleYAML := strings.Replace(baseYAML, "      domain_suffix: [\"netflix.com\"]\n", "      strategy: system\n      domain_suffix: [\"netflix.com\"]\n", 1)
+	if _, err := config.Parse([]byte(badRuleYAML)); err == nil {
+		t.Fatalf("M-1 REGRESSION: expected per-rule dns.unlock_rules[0].strategy=system to be rejected")
+	}
+}

@@ -408,7 +408,11 @@ func (r *Router) ResolveAllDualStack(ctx context.Context, host string) ([]net.IP
 		authoritative bool
 		err           error
 	)
-	if strategy != "system" && len(upstreams) > 0 {
+	// Only delegate to the OS resolver for the default path (gid == 0) or when no upstream is configured.
+	// Matched unlock rules (gid > 0) MUST ALWAYS query their dedicated unlock DNS server even under
+	// global dns.strategy="system" (M-1).
+	useSystem := len(upstreams) == 0 || (gid == 0 && strategy == "system")
+	if !useSystem {
 		ips, ttl, authoritative, err = r.queryUpstreams(ctx, dom, upstreams, "dual_all")
 	} else {
 		qCtx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -456,8 +460,11 @@ func (r *Router) resolveUncached(ctx context.Context, dom string, gid int, unloc
 		authoritative bool
 		err           error
 	)
-	// Honor strategy == "system" explicitly even when dns.servers is populated (M-8).
-	if strategy != "system" && len(upstreams) > 0 {
+	// Honor strategy == "system" explicitly for the default path (gid == 0) even when
+	// dns.servers is populated (M-8), while unlock rules (gid > 0) ALWAYS query their
+	// dedicated unlock DNS server (M-1).
+	useSystem := len(upstreams) == 0 || (gid == 0 && strategy == "system")
+	if !useSystem {
 		ips, ttl, authoritative, err = r.queryUpstreams(ctx, dom, upstreams, strategy)
 	} else {
 		qCtx, cancel := context.WithTimeout(ctx, r.timeout)
