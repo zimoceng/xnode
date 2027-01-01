@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.2"
+	version   = "1.1.3"
 	buildTime = "dev"
 )
 
@@ -340,18 +340,13 @@ func runDeepConfigCheck(cfg *config.Config) error {
 			}
 		}
 		if rawDom := strings.TrimSpace(n.CertDomain); rawDom != "" {
-			// Split raw cert_domain directly so invalid tokens are NEVER silently dropped by ParseDomains (M-9)!
-			tokens := strings.FieldsFunc(rawDom, func(r rune) bool {
-				return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
-			})
-			if len(tokens) == 0 {
-				return fmt.Errorf("nodes[%d] (%s): empty cert_domain", i, n.Name)
+			// Share SplitCertDomains with runtime ParseDomains so -check and runtime never disagree (M-3)!
+			valid, invalid := tlsutil.SplitCertDomains(rawDom)
+			if len(invalid) > 0 {
+				return fmt.Errorf("nodes[%d] (%s): invalid cert_domain %q", i, n.Name, invalid[0])
 			}
-			for _, dom := range tokens {
-				dom = strings.ToLower(strings.TrimSpace(dom))
-				if !tlsutil.IsValidACMEDomain(dom) {
-					return fmt.Errorf("nodes[%d] (%s): invalid cert_domain %q", i, n.Name, dom)
-				}
+			if len(valid) == 0 {
+				return fmt.Errorf("nodes[%d] (%s): empty cert_domain", i, n.Name)
 			}
 		}
 		if n.Reality != nil && strings.TrimSpace(n.Reality.PrivateKey) != "" {

@@ -9,8 +9,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/apernet/quic-go"
 
 	"xiaov2b-node/internal/limiter"
+	"xiaov2b-node/internal/outbound"
 	"xiaov2b-node/internal/protocol"
 )
 
@@ -136,5 +140,43 @@ func TestBuildMasqHandlerFallbackAddr(t *testing.T) {
 	buildMasqHandler(decoy.URL).ServeHTTP(rec2, httptest.NewRequest("GET", "/index", nil))
 	if rec2.Code != http.StatusOK || rec2.Header().Get("X-Decoy") != "hy2-ok" || rec2.Body.String() != "HY2-FALLBACK-BODY" {
 		t.Fatalf("expected MasqHandler to proxy FallbackAddr, got code=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+}
+
+type mockHyStream struct {
+	net.Conn
+}
+
+func (m *mockHyStream) StreamID() quic.StreamID { return 1 }
+
+// M-2: Sending 1 byte ('G' or 0x16) and pausing past HandshakeTimeout MUST fail closed in hy2Hook.TCP
+// (blocking slow-drip BT/SNI bypass), while 0-byte server-speaks-first protocols (SSH/SMTP) stay allowed!
+func TestM2_Hy2HookTCPFailsClosedOnSlowPartialSniffButAllowsSSH(t *testing.T) {
+	srv := New(protocol.Deps{
+		Dialer:           &outbound.Dialer{BlockBT: true, Sniff: true},
+		HandshakeTimeout: 80 * time.Millisecond,
+	})
+	hook := &hy2Hook{s: srv}
+
+	// 1. Slow 1-byte 'G' (incomplete HTTP prefix) -> MUST fail closed after extended HandshakeTimeout!
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	go func() {
+		_, _ = c1.Write([]byte("G"))
+	}()
+	reqAddr := "93.184.216.34:80"
+	if _, err := hook.TCP(&mockHyStream{Conn: s1}, &reqAddr); err == nil {
+		t.Fatalf("M-2 REGRESSION: slow 1-byte HTTP probe bypassed hy2Hook.TCP after timeout!")
+	}
+
+	// 2. Server-speaks-first (SSH/SMTP: 0 bytes from client) -> MUST be allowed cleanly!
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	reqSSH := "93.184.216.34:22"
+	got, err := hook.TCP(&mockHyStream{Conn: s2}, &reqSSH)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("M-2: server-speaks-first (0 bytes) should pass cleanly, got len=%d err=%v", len(got), err)
 	}
 }

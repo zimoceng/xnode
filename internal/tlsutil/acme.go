@@ -208,24 +208,34 @@ func IsValidACMEDomain(d string) bool {
 	return true
 }
 
-// ParseDomains splits a comma-separated cert_domain string into strictly validated RFC 1035 domains.
-func ParseDomains(raw string) []string {
+// SplitCertDomains splits a comma-separated (ASCII or full-width) cert_domain string into
+// deduplicated valid RFC 1035 domains and invalid tokens so -check and runtime agree 100% (M-3).
+func SplitCertDomains(raw string) (valid, invalid []string) {
 	raw = strings.ReplaceAll(raw, "，", ",")
-	var out []string
 	seen := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
-		d := strings.ToLower(strings.TrimSpace(part))
-		d = strings.TrimRight(d, ".")
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		d := strings.ToLower(strings.TrimRight(trimmed, "."))
 		if !IsValidACMEDomain(d) {
+			invalid = append(invalid, trimmed)
 			continue
 		}
 		if _, dup := seen[d]; dup {
 			continue
 		}
 		seen[d] = struct{}{}
-		out = append(out, d)
+		valid = append(valid, d)
 	}
-	return out
+	return valid, invalid
+}
+
+// ParseDomains splits a comma-separated cert_domain string into strictly validated RFC 1035 domains.
+func ParseDomains(raw string) []string {
+	valid, _ := SplitCertDomains(raw)
+	return valid
 }
 
 // CertPathsForDomain returns deterministic PEM storage paths strictly confined inside certDir (P1-9).

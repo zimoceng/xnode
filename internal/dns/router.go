@@ -842,6 +842,10 @@ func parseAndValidateDNSResponse(resp []byte, reqID uint16, wantName string, qty
 }
 
 func orderIPs(ips []net.IP, strategy string) []net.IP {
+	if strategy == "system" {
+		// Preserve OS resolver's RFC 6724 address selection order (L-1).
+		return ips
+	}
 	var v4, v6 []net.IP
 	for _, ip := range ips {
 		if ip4 := ip.To4(); ip4 != nil {

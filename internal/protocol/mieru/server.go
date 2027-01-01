@@ -375,9 +375,6 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	if userUUID == "" || !s.deps.Limiter.IsActive(userUUID) {
 		return
 	}
-	if userUUID == "" {
-		return
-	}
 
 	releasePreAuth()
 

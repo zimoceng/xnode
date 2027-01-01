@@ -397,6 +397,12 @@ func (h *hy2Hook) TCP(stream hyserver.HyStream, reqAddr *string) (first []byte, 
 		}
 		return nil, nil
 	}
+	// Fail-closed: if the client sent partial TLS/HTTP/BT bytes that STILL remain incomplete after
+	// HandshakeTimeout, reject instead of bypassing BlockBT/Sniff (M-2). Server-speaks-first protocols
+	// (SSH/SMTP) arrive with len(first)==0 and remain unaffected.
+	if audit.NeedsMoreSniffBytes(first) {
+		return nil, errors.New("blocked by policy")
+	}
 	if err := h.s.deps.Dialer.InspectFirstPayload(first); err != nil {
 		return nil, errors.New("blocked by policy")
 	}

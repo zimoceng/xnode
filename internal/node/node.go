@@ -556,7 +556,9 @@ func (n *Node) syncOnce(ctx context.Context) {
 		n.mu.Unlock()
 		if srv != nil {
 			if uErr := srv.UpdateConfig(nodeCfg); uErr != nil {
-				n.logger.Warn("hot-update node config returned warning", "err", uErr)
+				// Reset config ETag so the next syncOnce fetches and retries instead of locking on HTTP 304 (M-1)!
+				n.panelClient.ResetConfigETag()
+				n.logger.Error("hot-update node config failed (will retry on next poll)", "err", uErr)
 			}
 		}
 		n.applyPanelRoutes(nodeCfg.Routes)

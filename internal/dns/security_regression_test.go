@@ -324,4 +324,11 @@ func TestM8_ResolveAllDualStackQueriesBothFamilies(t *testing.T) {
 	if !sawV4 || !sawV6 {
 		t.Fatalf("M-8 REGRESSION: ResolveAllDualStack missed a family under prefer_ipv4! got=%v", ips)
 	}
+
+	// L-1: orderIPs with strategy=="system" MUST preserve OS RFC 6724 order (not force IPv4-first)!
+	in := []net.IP{net.ParseIP("2606:4700:4700::1111"), net.ParseIP("1.1.1.1")}
+	ordered := orderIPs(in, "system")
+	if len(ordered) != 2 || ordered[0].String() != "2606:4700:4700::1111" {
+		t.Fatalf("L-1 REGRESSION: orderIPs(system) altered OS order: got=%v", ordered)
+	}
 }

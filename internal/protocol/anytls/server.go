@@ -504,8 +504,8 @@ func (st *anytlsStream) Abort(err error) {
 		st.abortErr = err
 		cb = st.onAbortFn
 		st.onAbortFn = nil
-		st.abortErrMu.Unlock()
 		close(st.abortCh)
+		st.abortErrMu.Unlock()
 		if cb != nil {
 			cb()
 		}

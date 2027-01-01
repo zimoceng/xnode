@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"xiaov2b-node/internal/config"
+	"xiaov2b-node/internal/tlsutil"
 )
 
 // P2-4 & M-14: Structured YAML AST secret masking catches list-first-line items, case-insensitive keys,
@@ -120,5 +121,44 @@ nodes:
 	wildSNI := strings.Replace(validYAML, "    reality:\n      dest: \"example.com:443\"\n      short_ids: [\"a1b2c3d4\"]\n", "    cert_mode: http\n    sni: \"*.edge.example.com\"\n", 1)
 	if _, err := config.Parse([]byte(wildSNI)); err == nil {
 		t.Fatalf("M-9: wildcard sni under cert_mode=http must be rejected")
+	}
+
+	// M-3: -check and runtime tlsutil.ParseDomains MUST agree on cert_domain parsing!
+	certCases := []struct {
+		name      string
+		raw       string
+		wantOK    bool
+		wantDoms  []string
+	}{
+		{"space_separated_rejected", "a.com b.com", false, nil},
+		{"trailing_dot_accepted", "example.com.", true, []string{"example.com"}},
+		{"fullwidth_comma_accepted", "a.example.com，b.example.com", true, []string{"a.example.com", "b.example.com"}},
+		{"bad_second_token_rejected", "ok.example.com, ../evil", false, nil},
+		{"only_commas_rejected", ", ,", false, nil},
+	}
+	for _, tc := range certCases {
+		t.Run(tc.name, func(t *testing.T) {
+			yml := strings.Replace(validYAML,
+				"    reality:\n      dest: \"example.com:443\"\n      short_ids: [\"a1b2c3d4\"]\n",
+				"    cert_mode: http\n    cert_domain: \""+tc.raw+"\"\n", 1)
+			parsedCfg, err := config.Parse([]byte(yml))
+			if err != nil {
+				t.Fatalf("config.Parse failed unexpectedly: %v", err)
+			}
+			checkErr := runDeepConfigCheck(parsedCfg)
+			runtimeDoms := tlsutil.ParseDomains(tc.raw)
+			if tc.wantOK {
+				if checkErr != nil {
+					t.Fatalf("M-3: -check rejected valid cert_domain %q: %v", tc.raw, checkErr)
+				}
+				if strings.Join(runtimeDoms, ",") != strings.Join(tc.wantDoms, ",") {
+					t.Fatalf("M-3: ParseDomains(%q) = %v, want %v", tc.raw, runtimeDoms, tc.wantDoms)
+				}
+			} else {
+				if checkErr == nil {
+					t.Fatalf("M-3: -check accepted invalid cert_domain %q (runtime got %v)", tc.raw, runtimeDoms)
+				}
+			}
+		})
 	}
 }
