@@ -247,6 +247,8 @@ type anytlsStream struct {
 	abortErr     error
 	buffered     atomic.Int64
 	pending      []byte
+	deadlineMu   sync.Mutex
+	deadlineCap  int64        // optional monotonic upper bound on readDeadline (unix nanos)
 	readDeadline atomic.Int64 // unix nanos; 0 = no deadline
 	deadlineWake chan struct{}
 }
@@ -319,16 +321,40 @@ func (st *anytlsStream) Push(data []byte) bool {
 }
 
 func (st *anytlsStream) SetReadDeadline(t time.Time) error {
-	if t.IsZero() {
-		st.readDeadline.Store(0)
-	} else {
-		st.readDeadline.Store(t.UnixNano())
+	var ns int64
+	if !t.IsZero() {
+		ns = t.UnixNano()
 	}
+	st.deadlineMu.Lock()
+	if st.deadlineCap > 0 && (ns == 0 || ns > st.deadlineCap) {
+		ns = st.deadlineCap
+	}
+	st.readDeadline.Store(ns)
+	st.deadlineMu.Unlock()
 	select {
 	case st.deadlineWake <- struct{}{}:
 	default:
 	}
 	return nil
+}
+
+// CapReadDeadline enforces an immutable upper bound on readDeadline so concurrent SetReadDeadline(now+5m)
+// calls can NEVER extend the deadline past a target-closed grace period regardless of goroutine scheduling!
+func (st *anytlsStream) CapReadDeadline(t time.Time) {
+	ns := t.UnixNano()
+	st.deadlineMu.Lock()
+	if st.deadlineCap == 0 || ns < st.deadlineCap {
+		st.deadlineCap = ns
+	}
+	cur := st.readDeadline.Load()
+	if cur == 0 || cur > st.deadlineCap {
+		st.readDeadline.Store(st.deadlineCap)
+	}
+	st.deadlineMu.Unlock()
+	select {
+	case st.deadlineWake <- struct{}{}:
+	default:
+	}
 }
 
 func (st *anytlsStream) getAbortErr() error {
@@ -765,8 +791,11 @@ func (s *Server) handleStream(
 	}
 
 	var (
-		wg        sync.WaitGroup
-		clientFIN atomic.Bool
+		wg                sync.WaitGroup
+		clientFIN         atomic.Bool
+		clientFINDeadline atomic.Int64
+		targetFIN         atomic.Bool
+		targetFINDeadline atomic.Int64
 	)
 	wg.Add(2)
 
@@ -777,7 +806,12 @@ func (s *Server) handleStream(
 		sniffDone := !(s.deps.Dialer.BlockBT || s.deps.Dialer.Sniff)
 		var sniffAcc []byte
 		for {
-			if idle > 0 {
+			if targetFIN.Load() {
+				// Target already closed: NEVER overwrite the 2s grace deadline with 5m idle!
+				if dl := targetFINDeadline.Load(); dl > 0 {
+					_ = st.SetReadDeadline(time.Unix(0, dl))
+				}
+			} else if idle > 0 {
 				_ = st.SetReadDeadline(time.Now().Add(idle))
 			}
 			n, rErr := st.Read(buf)
@@ -816,14 +850,17 @@ func (s *Server) handleStream(
 			if rErr != nil {
 				// ONLY half-close TCP cleanly on genuine client cmdFIN (io.EOF); abort hard on overflow/eviction (CR-3)!
 				if errors.Is(rErr, io.EOF) {
+					grace := time.Now().Add(15 * time.Second)
+					if idle > 0 && idle < 15*time.Second {
+						grace = time.Now().Add(idle)
+					}
+					clientFINDeadline.Store(grace.UnixNano())
 					clientFIN.Store(true)
 					if tc, ok := targetConn.(*net.TCPConn); ok {
 						_ = tc.CloseWrite()
 					}
 					// Cap lingering target response read after client FIN so abandoned streams don't linger 5m (M-11).
-					if idle == 0 || idle > 15*time.Second {
-						_ = targetConn.SetReadDeadline(time.Now().Add(15 * time.Second))
-					}
+					_ = targetConn.SetReadDeadline(grace)
 				} else {
 					_ = targetConn.Close()
 				}
@@ -837,12 +874,12 @@ func (s *Server) handleStream(
 		defer wg.Done()
 		buf := make([]byte, 16*1024)
 		for {
-			rdIdle := idle
-			if clientFIN.Load() && (rdIdle == 0 || rdIdle > 15*time.Second) {
-				rdIdle = 15 * time.Second
-			}
-			if rdIdle > 0 {
-				_ = targetConn.SetReadDeadline(time.Now().Add(rdIdle))
+			if clientFIN.Load() {
+				if dl := clientFINDeadline.Load(); dl > 0 {
+					_ = targetConn.SetReadDeadline(time.Unix(0, dl))
+				}
+			} else if idle > 0 {
+				_ = targetConn.SetReadDeadline(time.Now().Add(idle))
 			}
 			n, rErr := targetConn.Read(buf)
 			if n > 0 {
@@ -863,8 +900,12 @@ func (s *Server) handleStream(
 				// Immediately emit cmdFIN when target closes so client sees EOF instead of hanging 5 minutes (CR-3)!
 				sendFIN()
 				if errors.Is(rErr, io.EOF) {
-					// Short grace window for client cmdFIN, avoiding 5-minute goroutine/slot pin.
-					_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+					// Monotonically cap stream read deadline to 2s so Client->Target goroutine can NEVER
+					// overwrite it back to 5m idle under any scheduling order (CR-3).
+					grace := time.Now().Add(2 * time.Second)
+					targetFINDeadline.Store(grace.UnixNano())
+					targetFIN.Store(true)
+					st.CapReadDeadline(grace)
 				} else {
 					st.Abort(rErr)
 				}
