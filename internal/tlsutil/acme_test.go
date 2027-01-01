@@ -510,3 +510,90 @@ func Test13_ACMERenewalFailureRejectsExpiredInMemoryCert(t *testing.T) {
 		t.Fatalf("#13 REGRESSION: EnsureCert returned nil while falling back to an expired certificate!")
 	}
 }
+
+// #9: Single-file atomic bundle + previous generation fallback MUST survive a torn .key/.crt
+// rename when restarting offline without CA access!
+func Test09_ACMEAtomicBundleSurvivesTornKeyCertPair(t *testing.T) {
+	ca := newMockACMEServer(t, "", nil)
+	certDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	http01Addr := ln.Addr().String()
+	_ = ln.Close()
+	ca.http01Addr = http01Addr
+
+	mgr1, err := NewACMEManager(ACMEOptions{
+		Mode:         "http",
+		Domains:      []string{"atomic.example.com"},
+		KeyLength:    "ec-256",
+		CertDir:      certDir,
+		HTTPListen:   http01Addr,
+		DirectoryURL: ca.srv.URL + "/directory",
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := mgr1.EnsureCert(ctx); err != nil {
+		t.Fatalf("initial EnsureCert failed: %v", err)
+	}
+
+	// Simulate renewal #2 so prevBundlePath holds generation 1 while bundlePath holds generation 2.
+	if _, _, err := mgr1.obtainAndSave(ctx); err != nil {
+		t.Fatalf("second obtainAndSave failed: %v", err)
+	}
+
+	// Simulate crash mid-rename tearing .key vs .crt (write a brand-new mismatched private key to .key)!
+	_, mismatchedKeyPEM, err := generateCertKey("ec-256")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteFile(mgr1.keyPath, mismatchedKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tls.LoadX509KeyPair(mgr1.certPath, mgr1.keyPath); err == nil {
+		t.Fatalf("sanity check failed: legacy cert/key pair should be torn/mismatched")
+	}
+
+	// Shut down CA (offline restart!) and construct a fresh ACMEManager.
+	ca.srv.Close()
+	mgrOffline, err := NewACMEManager(ACMEOptions{
+		Mode:         "http",
+		Domains:      []string{"atomic.example.com"},
+		KeyLength:    "ec-256",
+		CertDir:      certDir,
+		DirectoryURL: ca.srv.URL + "/directory",
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgrOffline.EnsureCert(ctx); err != nil {
+		t.Fatalf("#9 REGRESSION: offline restart failed despite intact atomic bundle: %v", err)
+	}
+
+	// Also verify previous-generation bundle fallback if primary bundle is corrupted alongside torn legacy pair!
+	if err := atomicWriteFile(mgr1.bundlePath, []byte("corrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgrPrevFallback, err := NewACMEManager(ACMEOptions{
+		Mode:         "http",
+		Domains:      []string{"atomic.example.com"},
+		KeyLength:    "ec-256",
+		CertDir:      certDir,
+		DirectoryURL: ca.srv.URL + "/directory",
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgrPrevFallback.EnsureCert(ctx); err != nil {
+		t.Fatalf("#9 REGRESSION: offline restart failed to recover from previous generation bundle: %v", err)
+	}
+}

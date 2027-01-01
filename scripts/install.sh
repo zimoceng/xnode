@@ -115,10 +115,96 @@ esac
 
 ASSET_NAME="xiaov2b-node-linux-${GOARCH}"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf -- "$TMP_DIR"' EXIT
 TMP_BIN="${TMP_DIR}/${ASSET_NAME}"
 TMP_SUMS="${TMP_DIR}/sha256sums.txt"
 TMP_CLI_READY=""
+
+# 事务状态标记：确保从首次修改现网文件起到就绪确认前任何步骤出错（含 daemon-reload/enable）均自动回滚（#7）
+MUTATION_STARTED="false"
+UPGRADE_COMMITTED="false"
+IN_ROLLBACK="false"
+HAS_PREV_BIN="false"
+HAS_PREV_CLI="false"
+HAS_PREV_CONF="false"
+HAS_PREV_UNIT="false"
+BIN_CREATED_NEW="false"
+CLI_CREATED_NEW="false"
+CONF_CREATED_NEW="false"
+UNIT_CREATED_NEW="false"
+WAS_ENABLED_BEFORE="false"
+
+service_is_ready() {
+  if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    return 1
+  fi
+  local sub=""
+  sub="$(systemctl show -p SubState --value "$SERVICE_NAME" 2>/dev/null || true)"
+  if [[ -n "$sub" && "$sub" != "running" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+rollback_all_files_and_service() {
+  if [[ "$IN_ROLLBACK" == "true" ]]; then
+    return 0
+  fi
+  IN_ROLLBACK="true"
+  set +e
+  echo "[ERROR] 升级中途或服务就绪校验失败！正在打印最近日志并还原全部升级前文件（二进制/CLI/Unit/配置）..." >&2
+  journalctl -u "$SERVICE_NAME" -n 25 --no-pager || true
+  if [[ "$HAS_PREV_BIN" == "true" && -f "${BIN_PATH}.prev" ]]; then
+    mv -f "${BIN_PATH}.prev" "$BIN_PATH"
+  elif [[ "$BIN_CREATED_NEW" == "true" ]]; then
+    rm -f "$BIN_PATH"
+  fi
+  if [[ "$HAS_PREV_CLI" == "true" && -f "${CLI_PATH}.prev" ]]; then
+    mv -f "${CLI_PATH}.prev" "$CLI_PATH"
+  elif [[ "$CLI_CREATED_NEW" == "true" ]]; then
+    rm -f "$CLI_PATH"
+  fi
+  if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
+    mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
+    systemctl daemon-reload || true
+  elif [[ "$UNIT_CREATED_NEW" == "true" ]]; then
+    rm -f "$UNIT_FILE"
+    systemctl daemon-reload || true
+  fi
+  if [[ "$HAS_PREV_CONF" == "true" && -f "${CONF_FILE}.prev" ]]; then
+    mv -f "${CONF_FILE}.prev" "$CONF_FILE"
+  elif [[ "$CONF_CREATED_NEW" == "true" ]]; then
+    rm -f "$CONF_FILE"
+  fi
+  if [[ "$HAS_PREV_UNIT" != "true" && "$WAS_ENABLED_BEFORE" != "true" ]]; then
+    systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+  fi
+  echo "[WARN] 文件恢复完成：已还原升级前的二进制/CLI/Unit/配置文件。" >&2
+
+  if [[ "$HAS_PREV_BIN" == "true" ]]; then
+    local rb_ok="false"
+    if systemctl restart "$SERVICE_NAME"; then
+      sleep "$READY_SLEEP"
+      if service_is_ready; then
+        rb_ok="true"
+      fi
+    fi
+    if [[ "$rb_ok" == "true" ]]; then
+      echo "[WARN] 节点就绪确认：上一版本服务已重新拉起并处于 running 就绪状态（本次升级已中止）。" >&2
+    else
+      echo "[ERROR] 节点未就绪：文件已还原，但上一版本服务未能恢复运行！请立即人工排查 journalctl -u ${SERVICE_NAME}！" >&2
+    fi
+  fi
+}
+
+on_exit() {
+  local rc=$?
+  if [[ "$MUTATION_STARTED" == "true" && "$UPGRADE_COMMITTED" != "true" && "$IN_ROLLBACK" != "true" ]]; then
+    rollback_all_files_and_service
+  fi
+  rm -rf -- "$TMP_DIR" 2>/dev/null || true
+  exit "$rc"
+}
+trap on_exit EXIT
 
 safe_install() {
   local mode="$1" owner="$2" group="$3" src="$4" dst="$5"
@@ -423,20 +509,23 @@ if [[ "$TEST_SANDBOX" != "true" ]]; then
   chmod 0750 "/var/lib/xiaov2b-node" "${CACHE_DIR}" "${CERT_DIR}"
 fi
 
-# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元），支持完整回滚
-HAS_PREV_BIN="false"
-HAS_PREV_CLI="false"
-HAS_PREV_CONF="false"
-HAS_PREV_UNIT="false"
-CONF_CREATED_NEW="false"
-
+# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元），支持完整事务回滚
+if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
+  WAS_ENABLED_BEFORE="true"
+fi
 if [[ -f "$BIN_PATH" ]]; then
   safe_install 0755 root root "$BIN_PATH" "${BIN_PATH}.prev"
   HAS_PREV_BIN="true"
+else
+  BIN_CREATED_NEW="true"
 fi
-if [[ -n "$TMP_CLI_READY" && -f "$CLI_PATH" ]]; then
-  safe_install 0755 root root "$CLI_PATH" "${CLI_PATH}.prev"
-  HAS_PREV_CLI="true"
+if [[ -n "$TMP_CLI_READY" ]]; then
+  if [[ -f "$CLI_PATH" ]]; then
+    safe_install 0755 root root "$CLI_PATH" "${CLI_PATH}.prev"
+    HAS_PREV_CLI="true"
+  else
+    CLI_CREATED_NEW="true"
+  fi
 fi
 if [[ -f "$CONF_FILE" ]]; then
   safe_install 0640 root "$SERVICE_NAME" "$CONF_FILE" "${CONF_FILE}.prev"
@@ -445,7 +534,12 @@ fi
 if [[ -f "$UNIT_FILE" ]]; then
   safe_install 0644 root root "$UNIT_FILE" "${UNIT_FILE}.prev"
   HAS_PREV_UNIT="true"
+else
+  UNIT_CREATED_NEW="true"
 fi
+
+# 从此处起进入原子切换事务：任何后续步骤失败（写 Unit / daemon-reload / enable / 重启）均由 EXIT 处理器自动回滚（#7）
+MUTATION_STARTED="true"
 
 # 原子切换二进制与控制面板
 safe_install 0755 root root "$TMP_BIN" "${BIN_PATH}.new"
@@ -556,7 +650,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=45s
 User=${SERVICE_NAME}
 Group=${SERVICE_NAME}
 ExecStart=${BIN_PATH} -c ${CONF_FILE}
@@ -607,62 +703,26 @@ if [[ "$CC" != "bbr" || "$QDISC" != "fq" ]]; then
   echo "[WARN] 建议开启 BBR + FQ 以获得最佳高延迟单线程吞吐。"
 fi
 
-rollback_all() {
-  echo "[ERROR] 新版本校验或启动失败！正在打印最近日志并还原全部升级前文件（二进制/CLI/Unit/配置）..." >&2
-  journalctl -u "$SERVICE_NAME" -n 25 --no-pager || true
-  if [[ "$HAS_PREV_BIN" == "true" && -f "${BIN_PATH}.prev" ]]; then
-    mv -f "${BIN_PATH}.prev" "$BIN_PATH"
-  fi
-  if [[ "$HAS_PREV_CLI" == "true" && -f "${CLI_PATH}.prev" ]]; then
-    mv -f "${CLI_PATH}.prev" "$CLI_PATH"
-  fi
-  if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
-    mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
-    systemctl daemon-reload || true
-  fi
-  if [[ "$HAS_PREV_CONF" == "true" && -f "${CONF_FILE}.prev" ]]; then
-    mv -f "${CONF_FILE}.prev" "$CONF_FILE"
-  elif [[ "$CONF_CREATED_NEW" == "true" ]]; then
-    rm -f "$CONF_FILE"
-  fi
-  echo "[WARN] 文件恢复完成：已还原升级前的二进制/CLI/Unit/配置文件。" >&2
-
-  if [[ "$HAS_PREV_BIN" == "true" ]]; then
-    local rb_ok="false"
-    if systemctl restart "$SERVICE_NAME"; then
-      sleep "$READY_SLEEP"
-      if systemctl is-active --quiet "$SERVICE_NAME"; then
-        rb_ok="true"
-      fi
-    fi
-    if [[ "$rb_ok" == "true" ]]; then
-      echo "[WARN] 节点就绪确认：上一版本服务已重新拉起并处于 active 状态（本次升级已中止）。" >&2
-    else
-      echo "[ERROR] 节点未就绪：文件已还原，但上一版本服务未能恢复运行！请立即人工排查 journalctl -u ${SERVICE_NAME}！" >&2
-    fi
-  fi
-  exit 1
-}
-
-echo "=== 5. 校验配置并安全启动服务（失败自动回滚四类文件并核验恢复状态） ==="
+echo "=== 5. 校验配置并安全启动服务（Type=notify 真实就绪确认，失败自动回滚四类文件） ==="
 post_ph_rc=0
 check_config_placeholder "$BIN_PATH" "$CONF_FILE" || post_ph_rc=$?
 if [[ "$post_ph_rc" -eq 2 ]]; then
+  UPGRADE_COMMITTED="true"
   rm -f "${BIN_PATH}.prev" "${CLI_PATH}.prev" "${UNIT_FILE}.prev" "${CONF_FILE}.prev"
   echo "[INFO] 检测到生效节点包含模板占位密钥，暂不启动服务。您可以直接输入 xnode 进入向导配置，或编辑 ${CONF_FILE} 后执行："
   echo "  xnode restart"
 elif [[ "$post_ph_rc" -ne 0 ]]; then
-  rollback_all
+  exit 1
 else
   if ! "$BIN_PATH" -check -c "$CONF_FILE"; then
-    rollback_all
+    exit 1
   fi
   restart_ok="false"
   if systemctl restart "$SERVICE_NAME"; then
     ready_hits=0
     for _ in 1 2 3 4 5; do
       sleep "$READY_SLEEP"
-      if systemctl is-active --quiet "$SERVICE_NAME"; then
+      if service_is_ready; then
         ready_hits=$((ready_hits + 1))
         if (( ready_hits >= 2 )); then
           restart_ok="true"
@@ -675,8 +735,9 @@ else
   fi
 
   if [[ "$restart_ok" != "true" ]]; then
-    rollback_all
+    exit 1
   fi
+  UPGRADE_COMMITTED="true"
   rm -f "${BIN_PATH}.prev" "${CLI_PATH}.prev" "${UNIT_FILE}.prev" "${CONF_FILE}.prev"
   systemctl status "$SERVICE_NAME" --no-pager -l
 fi

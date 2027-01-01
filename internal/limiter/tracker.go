@@ -114,6 +114,8 @@ func (u *userState) waitLimit(ctx context.Context, lim *rate.Limiter, n int) err
 	return nil
 }
 
+const defaultSelfAliveTTL = 3 * time.Minute
+
 // Manager tracks per-node isolated user traffic, speed limits, device limits,
 // hard connection caps, and instant eviction with zero zombie races and zero billing loss.
 type Manager struct {
@@ -126,9 +128,22 @@ type Manager struct {
 	users          map[string]*userState // uuid -> state
 	remoteAlive    map[int]int           // uid -> global alive IP count from panel alivelist
 	lastReportedIP map[int]int           // uid -> local IP count last confirmed pushed by THIS node
+	lastReportedAt time.Time             // when lastReportedIP was confirmed via /alive
+	selfAliveTTL   time.Duration         // expire stale self-deduction so other nodes are not masked (#5)
 
 	retiredMu      sync.Mutex
 	retiredTraffic map[int][2]int64 // traffic salvaged from evicted/removed users (P1-2)
+}
+
+func (m *Manager) selfReportedLocked(uid int, now time.Time) int {
+	ttl := m.selfAliveTTL
+	if ttl <= 0 {
+		ttl = defaultSelfAliveTTL
+	}
+	if !m.lastReportedAt.IsZero() && now.Sub(m.lastReportedAt) > ttl {
+		return 0
+	}
+	return m.lastReportedIP[uid]
 }
 
 // MaxConns returns the configured hard global connection cap (0 = unlimited).
@@ -266,7 +281,7 @@ func (m *Manager) CheckDeviceLimit(uuid, clientIP string) error {
 	lastSelf := 0
 	if ok {
 		remoteCount = m.remoteAlive[st.id]
-		lastSelf = m.lastReportedIP[st.id]
+		lastSelf = m.selfReportedLocked(st.id, time.Now())
 	}
 	m.mu.RUnlock()
 	if !ok {
@@ -340,7 +355,7 @@ func (m *Manager) RegisterConn(uuid, clientIP string, closer io.Closer) (*UserHa
 	lastSelf := 0
 	if ok {
 		remoteCount = m.remoteAlive[st.id]
-		lastSelf = m.lastReportedIP[st.id]
+		lastSelf = m.selfReportedLocked(st.id, time.Now())
 	}
 	m.mu.RUnlock()
 	if !ok {
@@ -486,13 +501,14 @@ func (m *Manager) SnapshotAlivePending(nodeID int) (alive map[int][]string, self
 }
 
 // ConfirmAliveReported records local IP counts after a successful /alive push so subsequent
-// cluster device_limit checks deduct this node's own reported IPs accurately (M-8).
+// cluster device_limit checks deduct this node's own reported IPs accurately (M-8, #5).
 func (m *Manager) ConfirmAliveReported(selfCounts map[int]int) {
 	if selfCounts == nil {
 		selfCounts = make(map[int]int)
 	}
 	m.mu.Lock()
 	m.lastReportedIP = selfCounts
+	m.lastReportedAt = time.Now()
 	m.mu.Unlock()
 }
 

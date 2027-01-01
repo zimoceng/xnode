@@ -286,7 +286,37 @@ case "\$cmd" in
     fi
     exit 0
     ;;
-  daemon-reload|enable|status)
+  daemon-reload)
+    if [[ "\${MOCK_SYSTEMCTL_FAIL_CMD:-}" == "daemon-reload" && ! -f "${sbox}/failed_once" ]]; then
+      touch "${sbox}/failed_once"
+      exit 1
+    fi
+    exit 0
+    ;;
+  enable)
+    if [[ "\${MOCK_SYSTEMCTL_FAIL_CMD:-}" == "enable" && ! -f "${sbox}/failed_once" ]]; then
+      touch "${sbox}/failed_once"
+      exit 1
+    fi
+    exit 0
+    ;;
+  is-enabled)
+    exit 0
+    ;;
+  show)
+    mode="\${MOCK_SYSTEMCTL_MODE:-ok}"
+    cnt=0
+    if [[ -f "\$count_file" ]]; then
+      cnt="\$(cat "\$count_file")"
+    fi
+    if [[ "\$mode" == "stuck_activating" && "\$cnt" -eq 1 ]]; then
+      echo "activating"
+      exit 0
+    fi
+    echo "running"
+    exit 0
+    ;;
+  disable|status)
     exit 0
     ;;
 esac
@@ -523,4 +553,99 @@ assert_file_contains "${WORK}/report.out" "json-warn-sample" "S12 cmd_report mat
 assert_file_contains "${WORK}/report.out" "text-error-sample" "S12 cmd_report matches text ERROR"
 pass "Scenario 12: xnode.sh cmd_check ignores comments and cmd_report matches text + JSON logs"
 
-echo "ALL 12 SCRIPT & ROLLBACK SCENARIOS PASSED!"
+# --- Scenario 13 (#6): Unit uses Type=notify & process stuck in 'activating' (not listening) triggers rollback ---
+S13="$(setup_sandbox s13)"
+rc=0
+MOCK_SYSTEMCTL_MODE=stuck_activating run_install "$S13" --version v1.1.6 --config "$NEW_VALID_CONF" || rc=$?
+assert_eq "$rc" "1" "S13 exit code on activating/not-ready service"
+assert_eq "$(bin_tag "${S13}/usr/local/bin/xiaov2b-node")" "ORIG" "S13 bin rolled back"
+assert_eq "$(cli_tag "${S13}/usr/local/bin/xnode")" "ORIG" "S13 cli rolled back"
+assert_file_contains "${S13}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S13 unit rolled back"
+assert_file_contains "${S13}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S13 conf rolled back"
+assert_file_contains "${S1}/etc/systemd/system/xiaov2b-node.service" "Type=notify" "Unit uses Type=notify"
+pass "Scenario 13: Type=notify unit + stuck 'activating' service fails readiness and rolls back all 4 files"
+
+# --- Scenario 14 (#7): Mid-upgrade daemon-reload / enable failure under set -e STILL runs EXIT rollback ---
+for fail_cmd in daemon-reload enable; do
+  S14="$(setup_sandbox "s14_${fail_cmd}")"
+  rc=0
+  MOCK_SYSTEMCTL_FAIL_CMD="$fail_cmd" run_install "$S14" --version v1.1.6 --config "$NEW_VALID_CONF" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then fail "S14(${fail_cmd}) expected non-zero exit"; fi
+  assert_eq "$(bin_tag "${S14}/usr/local/bin/xiaov2b-node")" "ORIG" "S14(${fail_cmd}) bin restored"
+  assert_eq "$(cli_tag "${S14}/usr/local/bin/xnode")" "ORIG" "S14(${fail_cmd}) cli restored"
+  assert_file_contains "${S14}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S14(${fail_cmd}) unit restored"
+  assert_file_contains "${S14}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S14(${fail_cmd}) conf restored"
+  assert_file_contains "${S14}/install.out" "文件恢复完成" "S14(${fail_cmd}) logged rollback"
+done
+pass "Scenario 14: Mid-upgrade daemon-reload / enable failures trigger automatic EXIT 4-file rollback"
+
+# --- Scenario 15 (#7 fresh install): Fresh install failure removes ONLY newly created files ---
+S15="$(setup_sandbox s15)"
+rm -f "${S15}/usr/local/bin/xiaov2b-node" "${S15}/usr/local/bin/xnode" \
+  "${S15}/etc/systemd/system/xiaov2b-node.service" "${S15}/etc/xiaov2b-node/config.yml"
+rc=0
+MOCK_SYSTEMCTL_FAIL_CMD=enable run_install "$S15" --version v1.1.6 --config "$NEW_VALID_CONF" || rc=$?
+if [[ "$rc" -eq 0 ]]; then fail "S15 expected non-zero exit"; fi
+for p in "${S15}/usr/local/bin/xiaov2b-node" "${S15}/usr/local/bin/xnode" \
+  "${S15}/etc/systemd/system/xiaov2b-node.service" "${S15}/etc/xiaov2b-node/config.yml"; do
+  if [[ -e "$p" ]]; then fail "S15 fresh-install rollback left file behind: $p"; fi
+done
+pass "Scenario 15: Failed fresh install cleanly removes all newly written files"
+
+# --- Scenario 16 (#8): xnode add refuses corrupt config and cancels safely on mixed placeholder ---
+CORRUPT_CONF="${WORK}/corrupt_wizard.yml"
+printf 'nodes:\n  - name: [broken yaml\n' > "$CORRUPT_CONF"
+CORRUPT_BEFORE="$(sha256sum "$CORRUPT_CONF" | awk '{print $1}')"
+rc=0
+(
+  # shellcheck source=/dev/null
+  source "$XNODE_HELPER"
+  # shellcheck disable=SC2329
+  require_root() { return 0; }
+  # shellcheck disable=SC2034
+  BIN_PATH="$REAL_BIN"
+  # shellcheck disable=SC2034
+  CONF_DIR="$WORK"
+  # shellcheck disable=SC2034
+  CONF_FILE="$CORRUPT_CONF"
+  cmd_wizard </dev/null >/dev/null 2>&1
+) || rc=$?
+if [[ "$rc" -eq 0 ]]; then fail "S16 expected cmd_wizard to reject corrupt YAML"; fi
+assert_eq "$(sha256sum "$CORRUPT_CONF" | awk '{print $1}')" "$CORRUPT_BEFORE" "S16 corrupt config unchanged"
+
+MIXED_CONF="${WORK}/mixed_wizard.yml"
+cat > "$MIXED_CONF" <<'EOF'
+nodes:
+  - name: live-node
+    panel_url: "https://panel.example.com"
+    panel_token: "live-real-token"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+  - name: draft-node
+    panel_url: "https://panel.example.com"
+    panel_token: "REPLACE_WITH_YOUR_TOKEN"
+    node_id: 2
+    node_type: anytls
+EOF
+MIXED_BEFORE="$(sha256sum "$MIXED_CONF" | awk '{print $1}')"
+(
+  # shellcheck source=/dev/null
+  source "$XNODE_HELPER"
+  # shellcheck disable=SC2329
+  require_root() { return 0; }
+  # shellcheck disable=SC2034
+  BIN_PATH="$REAL_BIN"
+  # shellcheck disable=SC2034
+  CONF_DIR="$WORK"
+  # shellcheck disable=SC2034
+  CONF_FILE="$MIXED_CONF"
+  # Pressing Enter selects default [0] Cancel and must NOT overwrite mixed config!
+  printf '\n' | cmd_wizard >/dev/null 2>&1
+) || fail "S16 expected default cancel to exit 0 cleanly"
+assert_eq "$(sha256sum "$MIXED_CONF" | awk '{print $1}')" "$MIXED_BEFORE" "S16 mixed config unchanged on cancel"
+pass "Scenario 16: xnode add refuses corrupt YAML and defaults to non-destructive cancel on mixed placeholder"
+
+echo "ALL 16 SCRIPT & ROLLBACK SCENARIOS PASSED!"

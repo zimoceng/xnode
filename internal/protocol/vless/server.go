@@ -48,6 +48,8 @@ type Server struct {
 	mu            sync.RWMutex
 	users         map[[16]byte]string // raw 16-byte UUID -> canonical string UUID
 	ln            net.Listener
+	listenIP      string
+	listenPort    int
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -312,9 +314,19 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
-// UpdateConfig hot-reloads REALITY short_id / server_name / dest / private_key without dropping connections.
+// UpdateConfig validates static listen address stability and hot-reloads REALITY
+// short_id / server_name / dest / private_key without dropping connections (#2).
 func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
-	if s.mode != "reality" || nodeCfg == nil {
+	if nodeCfg == nil {
+		return nil
+	}
+	s.mu.RLock()
+	curIP, curPort := s.listenIP, s.listenPort
+	s.mu.RUnlock()
+	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
+		return err
+	}
+	if s.mode != "reality" {
 		return nil
 	}
 	rc, err := buildRealityConfig(s.deps.NodeConfig.Reality, nodeCfg, s.deps.Dialer)
@@ -378,6 +390,8 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 
 	s.mu.Lock()
 	s.ln = rawLn
+	s.listenIP = listenIP
+	s.listenPort = port
 	s.cancel = cancel
 	s.listenSummary = fmt.Sprintf("%s:%d/TCP (%s)", hostDisp, port, desc)
 	s.mu.Unlock()

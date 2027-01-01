@@ -330,6 +330,90 @@ func visionRelay(
 		writeTimeout = 60 * time.Second
 	}
 
+	// Share bidirectional last-activity timestamp so one-way downloads/uploads (e.g. continuous
+	// download with silent uplink) are NEVER killed by idleTimeout while genuine bidirectional
+	// idle still closes promptly (#3)!
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	touchActivity := func() {
+		lastActivity.Store(time.Now().UnixNano())
+	}
+	nextReadDeadline := func() time.Time {
+		rem := idleTimeout - time.Since(time.Unix(0, lastActivity.Load()))
+		if rem < 50*time.Millisecond {
+			rem = 50 * time.Millisecond
+		}
+		if rem > idleTimeout {
+			rem = idleTimeout
+		}
+		return time.Now().Add(rem)
+	}
+	isTimeoutWhilePeerActive := func(err error) bool {
+		if idleTimeout <= 0 || err == nil {
+			return false
+		}
+		return isTimeoutErr(err) && time.Since(time.Unix(0, lastActivity.Load())) < idleTimeout
+	}
+	// readFullKeepAlive preserves partial frame reads across read-deadline timeouts when the
+	// peer direction is still active (#3).
+	readFullKeepAlive := func(rd io.Reader, conn net.Conn, dst []byte) error {
+		off := 0
+		for off < len(dst) {
+			if idleTimeout > 0 {
+				_ = conn.SetReadDeadline(nextReadDeadline())
+			}
+			n, rErr := rd.Read(dst[off:])
+			if n > 0 {
+				off += n
+				touchActivity()
+			}
+			if off >= len(dst) {
+				return nil
+			}
+			if rErr != nil {
+				if isTimeoutWhilePeerActive(rErr) {
+					continue
+				}
+				if off > 0 && errors.Is(rErr, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return rErr
+			}
+		}
+		return nil
+	}
+	var discardScratch [4096]byte
+	discardNKeepAlive := func(rd io.Reader, conn net.Conn, total int) error {
+		rem := total
+		for rem > 0 {
+			if idleTimeout > 0 {
+				_ = conn.SetReadDeadline(nextReadDeadline())
+			}
+			chunk := rem
+			if chunk > len(discardScratch) {
+				chunk = len(discardScratch)
+			}
+			n, rErr := rd.Read(discardScratch[:chunk])
+			if n > 0 {
+				rem -= n
+				touchActivity()
+			}
+			if rem <= 0 {
+				return nil
+			}
+			if rErr != nil {
+				if isTimeoutWhilePeerActive(rErr) {
+					continue
+				}
+				if errors.Is(rErr, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return rErr
+			}
+		}
+		return nil
+	}
+
 	wg.Add(2)
 
 	// Goroutine 1: Client -> Target (Vision unpadding -> optional raw direct splice/copy)
@@ -370,11 +454,12 @@ func visionRelay(
 
 		for {
 			if idleTimeout > 0 {
-				_ = clientTLS.SetReadDeadline(time.Now().Add(idleTimeout))
+				_ = clientTLS.SetReadDeadline(nextReadDeadline())
 			}
 			if !unpadding {
 				n, err := r.Read(plainBuf)
 				if n > 0 {
+					touchActivity()
 					if !inspectChunk(plainBuf[:n]) {
 						abortBoth()
 						return
@@ -390,6 +475,9 @@ func visionRelay(
 					}
 				}
 				if err != nil {
+					if isTimeoutWhilePeerActive(err) {
+						continue
+					}
 					if errors.Is(err, io.EOF) {
 						halfCloseWrite(targetConn)
 					} else {
@@ -403,14 +491,19 @@ func visionRelay(
 			// Vision padded block: [optional UUID(16) on first block] [cmd:1] [contentLen:2] [paddingLen:2] [content] [padding]
 			var hdr [5]byte
 			if firstBlock {
-				// Read incrementally so non-Vision clients sending <21B first payload never deadlock (M-9)!
+				// Read incrementally so non-Vision clients sending <21B first payload never deadlock (M-9)
+				// and preserve partial bytes across peer-active timeouts (#3)!
 				var peek [21]byte
 				got := 0
 				isVisionPrefix := true
 				for got < 21 {
+					if idleTimeout > 0 {
+						_ = clientTLS.SetReadDeadline(nextReadDeadline())
+					}
 					n, rerr := r.Read(peek[got:])
 					if n > 0 {
 						got += n
+						touchActivity()
 						chk := got
 						if chk > 16 {
 							chk = 16
@@ -424,6 +517,9 @@ func visionRelay(
 						break
 					}
 					if rerr != nil {
+						if isTimeoutWhilePeerActive(rerr) {
+							continue
+						}
 						if got > 0 && !bytes.Equal(peek[:min(got, 16)], userUUID[:min(got, 16)]) {
 							isVisionPrefix = false
 							break
@@ -454,7 +550,7 @@ func visionRelay(
 					continue
 				}
 			} else {
-				if _, err := io.ReadFull(r, hdr[:]); err != nil {
+				if err := readFullKeepAlive(r, clientTLS, hdr[:]); err != nil {
 					if errors.Is(err, io.EOF) {
 						halfCloseWrite(targetConn)
 					} else {
@@ -482,7 +578,7 @@ func visionRelay(
 			if contentLen > 0 {
 				zeroContentRun = 0
 				content = make([]byte, contentLen)
-				if _, err := io.ReadFull(r, content); err != nil {
+				if err := readFullKeepAlive(r, clientTLS, content); err != nil {
 					abortBoth()
 					return
 				}
@@ -494,7 +590,7 @@ func visionRelay(
 				}
 			}
 			if padLen > 0 {
-				if _, err := io.CopyN(io.Discard, r, int64(padLen)); err != nil {
+				if err := discardNKeepAlive(r, clientTLS, padLen); err != nil {
 					abortBoth()
 					return
 				}
@@ -569,12 +665,13 @@ func visionRelay(
 				// until sniffDone becomes true (or connection closes) BEFORE entering kernel splice(2)!
 				for !sniffDone {
 					if idleTimeout > 0 {
-						_ = raw.SetReadDeadline(time.Now().Add(idleTimeout))
+						_ = raw.SetReadDeadline(nextReadDeadline())
 					} else {
 						_ = raw.SetReadDeadline(time.Time{})
 					}
 					n, rErr := raw.Read(plainBuf)
 					if n > 0 {
+						touchActivity()
 						if !inspectChunk(plainBuf[:n]) {
 							abortBoth()
 							return
@@ -590,6 +687,9 @@ func visionRelay(
 						}
 					}
 					if rErr != nil {
+						if isTimeoutWhilePeerActive(rErr) {
+							continue
+						}
 						if errors.Is(rErr, io.EOF) {
 							halfCloseWrite(targetConn)
 						} else {
@@ -598,7 +698,7 @@ func visionRelay(
 						return
 					}
 				}
-				if dErr := directStreamHalf(ctx, targetConn, raw, handle, true, idleTimeout); errors.Is(dErr, io.EOF) {
+				if dErr := directStreamHalf(ctx, targetConn, raw, handle, true, idleTimeout, &lastActivity); errors.Is(dErr, io.EOF) {
 					halfCloseWrite(targetConn)
 				} else {
 					abortBoth()
@@ -623,10 +723,11 @@ func visionRelay(
 
 		for {
 			if idleTimeout > 0 {
-				_ = targetConn.SetReadDeadline(time.Now().Add(idleTimeout))
+				_ = targetConn.SetReadDeadline(nextReadDeadline())
 			}
 			n, err := targetConn.Read(buf)
 			if n > 0 {
+				touchActivity()
 				chunk := buf[:n]
 				if err := handle.RecordDownload(ctx, n); err != nil {
 					abortBoth()
@@ -704,7 +805,7 @@ func visionRelay(
 								return
 							}
 						}
-						if dErr := directStreamHalf(ctx, rawClient, targetConn, handle, false, idleTimeout); errors.Is(dErr, io.EOF) {
+						if dErr := directStreamHalf(ctx, rawClient, targetConn, handle, false, idleTimeout, &lastActivity); errors.Is(dErr, io.EOF) {
 							halfCloseWrite(rawClient)
 						} else {
 							abortBoth()
@@ -722,6 +823,9 @@ func visionRelay(
 				}
 			}
 			if err != nil {
+				if isTimeoutWhilePeerActive(err) {
+					continue
+				}
 				if !errors.Is(err, io.EOF) {
 					abortBoth()
 					return
@@ -755,12 +859,30 @@ func isTimeoutErr(err error) bool {
 //   - When idleTimeout == 0, clears both read & write deadlines so idle long connections are NEVER
 //     falsely killed on their first write after 60s (H-2); when idleTimeout > 0, sets dst write
 //     deadline to idleTimeout + 60s so write deadline never expires while waiting for src reads.
-func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.UserHandle, isUpload bool, idleTimeout time.Duration) error {
+func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.UserHandle, isUpload bool, idleTimeout time.Duration, lastActivity *atomic.Int64) error {
+	touch := func() {
+		if lastActivity != nil {
+			lastActivity.Store(time.Now().UnixNano())
+		}
+	}
+	peerActive := func() bool {
+		return lastActivity != nil && idleTimeout > 0 && time.Since(time.Unix(0, lastActivity.Load())) < idleTimeout
+	}
 	var copyBuf []byte
 	for {
 		if idleTimeout > 0 {
 			now := time.Now()
-			_ = src.SetReadDeadline(now.Add(idleTimeout))
+			rem := idleTimeout
+			if lastActivity != nil {
+				rem = idleTimeout - now.Sub(time.Unix(0, lastActivity.Load()))
+				if rem < 50*time.Millisecond {
+					rem = 50 * time.Millisecond
+				}
+				if rem > idleTimeout {
+					rem = idleTimeout
+				}
+			}
+			_ = src.SetReadDeadline(now.Add(rem))
 			_ = dst.SetWriteDeadline(now.Add(idleTimeout + 60*time.Second))
 		} else {
 			_ = src.SetReadDeadline(time.Time{})
@@ -769,6 +891,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 		if !handle.HasSpeedLimit() {
 			n, err := io.CopyN(dst, src, visionSpliceChunk)
 			if n > 0 {
+				touch()
 				if isUpload {
 					handle.AddUploadOnly(n)
 				} else {
@@ -776,8 +899,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 				}
 			}
 			if err != nil {
-				if n > 0 && isTimeoutErr(err) {
-					// Active low-bandwidth stream (e.g. SSH/WebSocket) made forward progress before reaching 128 KiB.
+				if isTimeoutErr(err) && (n > 0 || peerActive()) {
 					continue
 				}
 				return err
@@ -790,6 +912,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 		}
 		n, rErr := src.Read(copyBuf)
 		if n > 0 {
+			touch()
 			var limErr error
 			if isUpload {
 				limErr = handle.RecordUpload(ctx, n)
@@ -809,6 +932,9 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 			}
 		}
 		if rErr != nil {
+			if isTimeoutErr(rErr) && peerActive() {
+				continue
+			}
 			return rErr
 		}
 	}

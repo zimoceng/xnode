@@ -199,6 +199,8 @@ type Server struct {
 	users         map[[16]byte]*ssUser // O(1) lookup by blake3(uPSK)[:16]
 	tcpLn         net.Listener
 	udpConn       *net.UDPConn
+	listenIP      string
+	listenPort    int
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -326,7 +328,24 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
-func (s *Server) UpdateConfig(_ *panel.NodeConfigResp) error { return nil }
+func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
+	if nodeCfg == nil {
+		return nil
+	}
+	s.mu.RLock()
+	curIP, curPort := s.listenIP, s.listenPort
+	s.mu.RUnlock()
+	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
+		return err
+	}
+	if curPort > 0 && s.deps.PanelConfig != nil {
+		if !strings.EqualFold(strings.TrimSpace(nodeCfg.Cipher), strings.TrimSpace(s.deps.PanelConfig.Cipher)) ||
+			strings.TrimSpace(nodeCfg.ServerKey) != strings.TrimSpace(s.deps.PanelConfig.ServerKey) {
+			return fmt.Errorf("%w: ss2022 cipher/server_key changed", protocol.ErrRestartRequired)
+		}
+	}
+	return nil
+}
 
 func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	if err := s.UpdateUsers(users); err != nil {
@@ -357,6 +376,8 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	s.mu.Lock()
 	s.tcpLn = tcpLn
 	s.udpConn = udpConn
+	s.listenIP = listenIP
+	s.listenPort = port
 	s.cancel = cancel
 	hostDisp := listenIP
 	if hostDisp == "" {

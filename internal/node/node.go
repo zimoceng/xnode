@@ -694,7 +694,8 @@ func (n *Node) flushReport(ctx context.Context) {
 	n.mu.Unlock()
 
 	if len(merged) == 0 && len(alive) == 0 {
-		n.limiter.ConfirmAliveReported(selfCounts)
+		// Never clear lastReportedIP on an empty flush when no /alive request was sent,
+		// otherwise a single-device user reconnecting on a new IP gets self-locked (#5)!
 		return
 	}
 
@@ -709,7 +710,25 @@ func (n *Node) flushReport(ctx context.Context) {
 		}
 	}
 
-	outcome := n.panelClient.ReportDetailed(ctx, merged, alive)
+	// Clear committed traffic WAL IMMEDIATELY after /push is acknowledged (BEFORE issuing /alive)
+	// so a crash while /alive is in flight NEVER replays already-billed traffic on restart (#1)!
+	var walCleared sync.Once
+	commitTrafficWAL := func() {
+		walCleared.Do(func() {
+			n.mu.Lock()
+			n.pendingPush = make(map[int][2]int64)
+			n.mu.Unlock()
+			if len(merged) > 0 {
+				if clrErr := n.cache.SavePendingTraffic(nil); clrErr != nil {
+					n.logger.Error("clear committed WAL pending traffic file failed (manual reconciliation recommended)",
+						"err", clrErr,
+						"users_with_traffic", len(merged))
+				}
+			}
+		})
+	}
+
+	outcome := n.panelClient.ReportDetailedWithCommitHook(ctx, merged, alive, commitTrafficWAL)
 	if !outcome.TrafficCommitted && len(merged) > 0 {
 		if ctx.Err() == nil {
 			n.logger.Warn("push traffic failed (retaining WAL delta on disk for retry)",
@@ -722,30 +741,24 @@ func (n *Node) flushReport(ctx context.Context) {
 		if sErr := n.cache.SavePendingTraffic(merged); sErr != nil {
 			n.logger.Warn("persist pending traffic delta failed", "err", sErr)
 		}
-		// Only confirm alive self-counts if /alive actually succeeded or is unsupported (404) despite /push failure.
-		if (outcome.AliveErr == nil || outcome.AliveUnsupported) && outcome.Err == nil {
+		// Only confirm alive self-counts if we actually sent /alive and it succeeded/unsupported.
+		if len(alive) > 0 && (outcome.AliveErr == nil || outcome.AliveUnsupported) && outcome.Err == nil {
 			n.limiter.ConfirmAliveReported(selfCounts)
 		}
 		return
 	}
 
-	// Traffic was committed by panel (or there was no traffic delta): NEVER re-bill it even if /alive failed!
-	n.mu.Lock()
-	n.pendingPush = make(map[int][2]int64)
-	n.mu.Unlock()
-	if len(merged) > 0 {
-		if clrErr := n.cache.SavePendingTraffic(nil); clrErr != nil {
-			n.logger.Warn("clear persisted pending traffic file failed", "err", clrErr)
-		}
-	}
+	// Safety net: ensure committed traffic state & WAL are cleared even if hook wasn't triggered.
+	commitTrafficWAL()
 
-	// Commit local IP self-counts when /alive succeeded or panel returned 404 (unsupported);
-	// never confirm on transient /alive failure so a failed /alive never causes false self-lock (M-8, #02).
-	if outcome.AliveUnsupported {
-		n.logger.Debug("panel /alive endpoint unsupported (HTTP 404); local alive delta acknowledged")
-		n.limiter.ConfirmAliveReported(selfCounts)
-	} else if outcome.AliveErr == nil && outcome.Err == nil {
-		n.limiter.ConfirmAliveReported(selfCounts)
+	// Commit local IP self-counts ONLY when /alive was actually sent and succeeded/unsupported (#5, M-8).
+	if len(alive) > 0 {
+		if outcome.AliveUnsupported {
+			n.logger.Debug("panel /alive endpoint unsupported (HTTP 404); local alive delta acknowledged")
+			n.limiter.ConfirmAliveReported(selfCounts)
+		} else if outcome.AliveErr == nil && outcome.Err == nil {
+			n.limiter.ConfirmAliveReported(selfCounts)
+		}
 	}
 
 	if outcome.AliveErr != nil && ctx.Err() == nil {

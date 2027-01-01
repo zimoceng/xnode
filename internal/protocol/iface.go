@@ -259,8 +259,16 @@ func EncodeUDPAddr(ua *net.UDPAddr) []byte {
 	return out
 }
 
+// ErrRestartRequired indicates the panel changed a static listener parameter (e.g. port,
+// cipher, or obfs) that requires a process/listener restart and MUST NOT overwrite the
+// last known-good snapshot (#2).
+var ErrRestartRequired = errors.New("listener config changed; restart required to apply")
+
 // ResolveListenAddr computes the effective listen IP and single port from overrides + panel config.
 func ResolveListenAddr(nc config.NodeConfig, pc *panel.NodeConfigResp) (listenIP string, port int, err error) {
+	if pc == nil {
+		return "", 0, errors.New("nil panel config")
+	}
 	listenIP = pc.ListenIP
 	if nc.ListenIP != "" {
 		listenIP = nc.ListenIP
@@ -276,6 +284,23 @@ func ResolveListenAddr(nc config.NodeConfig, pc *panel.NodeConfigResp) (listenIP
 		return "", 0, fmt.Errorf("invalid server_port %d", port)
 	}
 	return listenIP, port, nil
+}
+
+// CheckStaticListenUnchanged validates candidate panel config against the currently bound
+// static listenIP/port (honoring local overrides). Rejects invalid ports or unapplied listen
+// address changes so syncOnce never overwrites the working offline snapshot (#2).
+func CheckStaticListenUnchanged(nc config.NodeConfig, curListenIP string, curPort int, nextCfg *panel.NodeConfigResp) error {
+	if nextCfg == nil {
+		return nil
+	}
+	nextIP, nextPort, err := ResolveListenAddr(nc, nextCfg)
+	if err != nil {
+		return err
+	}
+	if curPort > 0 && (nextIP != curListenIP || nextPort != curPort) {
+		return fmt.Errorf("%w: listen %s:%d -> %s:%d", ErrRestartRequired, curListenIP, curPort, nextIP, nextPort)
+	}
+	return nil
 }
 
 const (

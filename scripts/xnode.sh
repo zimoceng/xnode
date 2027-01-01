@@ -566,28 +566,45 @@ cmd_wizard() {
   mkdir -p "${CONF_DIR}"
 
   local mode="init"
-  local has_configured="false"
   if [[ -f "${CONF_FILE}" ]]; then
-    if check_config_placeholder "${CONF_FILE}"; then
-      has_configured="true"
+    local ph_rc=0
+    check_config_placeholder "${CONF_FILE}" || ph_rc=$?
+    if [[ "${ph_rc}" -eq 0 ]]; then
+      echo ""
+      echo -e "${BOLD}请选择向导模式：${PLAIN}"
+      echo -e "  ${GREEN}1.${PLAIN} 在现有配置下追加新的面板/节点块（保留已有节点）"
+      echo -e "  ${GREEN}2.${PLAIN} 重新初始化整个 config.yml（旧配置自动备份至 .bak）"
+      echo -e "  ${GREEN}0.${PLAIN} 取消返回"
+      read -rp "请输入选项 [1]: " wchoice
+      wchoice="${wchoice:-1}"
+      case "${wchoice}" in
+        1) mode="append" ;;
+        2) mode="init" ;;
+        0) return 0 ;;
+        *) err "无效选项"; return 1 ;;
+      esac
+    elif [[ "${ph_rc}" -eq 2 ]]; then
+      echo ""
+      warn "现有 ${CONF_FILE} 包含未替换的生效占位密钥 REPLACE_WITH_YOUR_TOKEN（可能为初始模板或混合配置）"
+      echo -e "  ${GREEN}1.${PLAIN} 在现有配置下追加新的节点块（保留已有节点与全局配置）"
+      echo -e "  ${YELLOW}2.${PLAIN} 备份旧配置至 .bak 并重新初始化全新 config.yml"
+      echo -e "  ${GREEN}0.${PLAIN} 取消返回（不修改现有配置）"
+      read -rp "请输入选项 [0]: " wchoice
+      wchoice="${wchoice:-0}"
+      case "${wchoice}" in
+        1) mode="append" ;;
+        2) mode="init" ;;
+        0) info "已取消，原配置文件未被改动"; return 0 ;;
+        *) err "无效选项"; return 1 ;;
+      esac
+    else
+      err "现有配置文件 ${CONF_FILE} 解析或校验失败，已拒绝自动覆盖（#8）！"
+      "${BIN_PATH}" -check -c "${CONF_FILE}" >&2 || true
+      warn "请先运行 \`xnode edit\` 修复原配置，或手动备份后删除 ${CONF_FILE} 再运行向导。"
+      return 1
     fi
-  fi
-  if [[ "${has_configured}" == "true" ]]; then
-    echo ""
-    echo -e "${BOLD}请选择向导模式：${PLAIN}"
-    echo -e "  ${GREEN}1.${PLAIN} 在现有配置下追加新的面板/节点块（保留已有节点）"
-    echo -e "  ${GREEN}2.${PLAIN} 重新初始化整个 config.yml（旧配置自动备份至 .bak）"
-    echo -e "  ${GREEN}0.${PLAIN} 取消返回"
-    read -rp "请输入选项 [1]: " wchoice
-    wchoice="${wchoice:-1}"
-    case "${wchoice}" in
-      1) mode="append" ;;
-      2) mode="init" ;;
-      0) return 0 ;;
-      *) err "无效选项"; return 1 ;;
-    esac
   else
-    info "检测到尚未初始化有效配置，将为您生成全新的 ${CONF_FILE}"
+    info "未发现现有配置，将为您生成全新的 ${CONF_FILE}"
   fi
 
   echo ""

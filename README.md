@@ -30,7 +30,7 @@
 **推荐（生产环境 — 锁定 Release Tag 并以 `&&` 串联强校验 `sha256sums.txt`，校验失败自动中止）：**
 
 ```bash
-TAG="v1.1.5" && \
+TAG="v1.1.6" && \
 curl -fsSLO "https://github.com/zimoceng/xnode/releases/download/${TAG}/install.sh" && \
 curl -fsSLO "https://github.com/zimoceng/xnode/releases/download/${TAG}/sha256sums.txt" && \
 grep ' install\.sh$' sha256sums.txt | sha256sum -c - && \

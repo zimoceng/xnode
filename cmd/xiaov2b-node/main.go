@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.5"
+	version   = "1.1.6"
 	gitCommit = "dev"
 	buildTime = "dev"
 )
@@ -275,6 +275,9 @@ func main() {
 
 	var startedCount atomic.Int32
 	var fatalCount atomic.Int32
+	var startMu sync.Mutex
+	var startedNodes []string
+	var failedNodes []string
 	var startWG sync.WaitGroup
 	for i, nd := range nodes {
 		nc := cfg.Nodes[i]
@@ -285,31 +288,63 @@ func main() {
 				if ctx.Err() == nil {
 					logger.Error("start node failed", "node", name, "err", sErr)
 					fatalCount.Add(1)
+					startMu.Lock()
+					failedNodes = append(failedNodes, name)
+					startMu.Unlock()
 				}
 				return
 			}
 			startedCount.Add(1)
+			startMu.Lock()
+			startedNodes = append(startedNodes, fmt.Sprintf("%s(%s)", name, n.ListenSummary()))
+			startMu.Unlock()
 		}(nd, nc.Name)
 	}
 
-	// Monitor concurrent startup: if EVERY node fails fatally before SIGTERM, exit non-zero cleanly!
+	// Wait for ALL configured nodes to bind their listeners before reporting systemd READY=1 (#6).
+	// If ANY node fails fatally during startup, refuse READY=1, log exact started vs failed lists,
+	// cleanly shut down started nodes, and exit 1 so systemd/install.sh rolls back immediately!
 	allDone := make(chan struct{})
 	go func() {
 		startWG.Wait()
 		close(allDone)
 	}()
 
+	exitCode := 0
 	select {
 	case <-allDone:
-		if startedCount.Load() == 0 && ctx.Err() == nil {
-			logger.Error("all nodes failed to start; exiting", "failed", fatalCount.Load())
-			os.Exit(1)
+		startMu.Lock()
+		okList := append([]string(nil), startedNodes...)
+		badList := append([]string(nil), failedNodes...)
+		startMu.Unlock()
+
+		if fatalCount.Load() > 0 && ctx.Err() == nil {
+			logger.Error("startup failed: not all configured nodes became ready",
+				"started", len(okList),
+				"failed", len(badList),
+				"started_nodes", okList,
+				"failed_nodes", badList,
+			)
+			_ = sdNotify(fmt.Sprintf("ERRNO=1\nSTATUS=startup failed (%d failed: %s)", len(badList), strings.Join(badList, ", ")))
+			exitCode = 1
+			stop()
+		} else {
+			logger.Info("xiaov2b-node ready",
+				"version", version,
+				"commit", gitCommit,
+				"started", len(okList),
+				"total", len(nodes),
+				"nodes", okList,
+			)
+			if nErr := sdNotify(fmt.Sprintf("READY=1\nSTATUS=ready (%d/%d nodes listening)", len(okList), len(nodes))); nErr != nil {
+				logger.Warn("systemd sd_notify READY=1 failed", "err", nErr)
+			}
+			<-ctx.Done()
 		}
-		logger.Info("xiaov2b-node ready", "version", version, "started", startedCount.Load(), "total", len(nodes))
-		<-ctx.Done()
 	case <-ctx.Done():
 	}
 
+	_ = sdNotify("STOPPING=1\nSTATUS=flushing traffic and shutting down")
 	logger.Info("shutdown signal received, flushing traffic and closing nodes...")
 	startWG.Wait()
 
@@ -323,6 +358,9 @@ func main() {
 	}
 	wg.Wait()
 	logger.Info("shutdown complete")
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }
 
 func hasActivePlaceholderToken(cfg *config.Config) bool {

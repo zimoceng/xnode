@@ -259,7 +259,7 @@ func TestH2_DirectStreamHalfZeroIdleTimeoutClearsDeadlines(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		defer dstS.Close()
-		done <- directStreamHalf(context.Background(), dstS, srcS, h, true, 0)
+		done <- directStreamHalf(context.Background(), dstS, srcS, h, true, 0, nil)
 	}()
 
 	go func() {

@@ -467,11 +467,10 @@ func (c *Client) FetchConfig(ctx context.Context) (*NodeConfigResp, error) {
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode config json: %w (body=%s)", err, c.redactToken(snippet(body)))
 	}
-	if newETag := resp.Header.Get("ETag"); newETag != "" {
-		c.mu.Lock()
-		c.configETag = newETag
-		c.mu.Unlock()
-	}
+	// RFC 9110: replace stored ETag unconditionally on HTTP 200 (clearing stale ETag when omitted, #4).
+	c.mu.Lock()
+	c.configETag = resp.Header.Get("ETag")
+	c.mu.Unlock()
 	return &out, nil
 }
 
@@ -513,11 +512,10 @@ func (c *Client) FetchUsers(ctx context.Context) ([]User, error) {
 	if out.Users == nil {
 		return nil, fmt.Errorf("users response missing required \"users\" key (body=%s)", c.redactToken(snippet(body)))
 	}
-	if newETag := resp.Header.Get("ETag"); newETag != "" {
-		c.mu.Lock()
-		c.usersETag = newETag
-		c.mu.Unlock()
-	}
+	// RFC 9110: replace stored ETag unconditionally on HTTP 200 (clearing stale ETag when omitted, #4).
+	c.mu.Lock()
+	c.usersETag = resp.Header.Get("ETag")
+	c.mu.Unlock()
 	return *out.Users, nil
 }
 
@@ -557,6 +555,12 @@ func (c *Client) FetchAliveList(ctx context.Context) (map[int]int, error) {
 // ReportDetailed sends traffic deltas and online IPs while explicitly reporting whether traffic
 // was committed so a subsequent /alive failure NEVER causes double-billing (P1-2).
 func (c *Client) ReportDetailed(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) ReportOutcome {
+	return c.ReportDetailedWithCommitHook(ctx, traffic, alive, nil)
+}
+
+// ReportDetailedWithCommitHook invokes onTrafficCommitted IMMEDIATELY after traffic is accepted
+// by the panel (BEFORE issuing v1 /alive), closing the crash-between-push-and-alive replay window (#1).
+func (c *Client) ReportDetailedWithCommitHook(ctx context.Context, traffic map[int][2]int64, alive map[int][]string, onTrafficCommitted func()) ReportOutcome {
 	if len(traffic) == 0 && len(alive) == 0 {
 		return ReportOutcome{TrafficCommitted: true}
 	}
@@ -566,10 +570,13 @@ func (c *Client) ReportDetailed(ctx context.Context, traffic map[int][2]int64, a
 
 	if useV2 {
 		err := c.reportV2(ctx, traffic, alive)
+		if err == nil && len(traffic) > 0 && onTrafficCommitted != nil {
+			onTrafficCommitted()
+		}
 		return ReportOutcome{TrafficCommitted: err == nil, Err: err}
 	}
 
-	out := c.reportV1Detailed(ctx, traffic, alive)
+	out := c.reportV1Detailed(ctx, traffic, alive, onTrafficCommitted)
 	if out.Err == nil {
 		return out
 	}
@@ -579,6 +586,9 @@ func (c *Client) ReportDetailed(ctx context.Context, traffic map[int][2]int64, a
 			c.mu.Lock()
 			c.useV2 = true
 			c.mu.Unlock()
+			if len(traffic) > 0 && onTrafficCommitted != nil {
+				onTrafficCommitted()
+			}
 			return ReportOutcome{TrafficCommitted: true}
 		} else {
 			return ReportOutcome{
@@ -599,7 +609,7 @@ func (c *Client) Report(ctx context.Context, traffic map[int][2]int64, alive map
 	return out.AliveErr
 }
 
-func (c *Client) reportV1Detailed(ctx context.Context, traffic map[int][2]int64, alive map[int][]string) ReportOutcome {
+func (c *Client) reportV1Detailed(ctx context.Context, traffic map[int][2]int64, alive map[int][]string, onTrafficCommitted func()) ReportOutcome {
 	trafficCommitted := len(traffic) == 0
 	if len(traffic) > 0 {
 		payload := make(map[string][2]int64, len(traffic))
@@ -610,6 +620,9 @@ func (c *Client) reportV1Detailed(ctx context.Context, traffic map[int][2]int64,
 			return ReportOutcome{TrafficCommitted: false, Err: err}
 		}
 		trafficCommitted = true
+		if onTrafficCommitted != nil {
+			onTrafficCommitted()
+		}
 	}
 	if len(alive) > 0 {
 		payload := make(map[string][]string, len(alive))

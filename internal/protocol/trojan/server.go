@@ -45,6 +45,8 @@ type Server struct {
 	mu            sync.RWMutex
 	users         map[string]string // hex(sha224(uuid)) -> uuid
 	ln            net.Listener
+	listenIP      string
+	listenPort    int
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -78,7 +80,12 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
-func (s *Server) UpdateConfig(_ *panel.NodeConfigResp) error { return nil }
+func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
+	s.mu.RLock()
+	curIP, curPort := s.listenIP, s.listenPort
+	s.mu.RUnlock()
+	return protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg)
+}
 
 func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	if err := s.UpdateUsers(users); err != nil {
@@ -113,6 +120,8 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	s.mu.Lock()
 	s.tlsCfg = tlsCfg
 	s.ln = rawLn
+	s.listenIP = listenIP
+	s.listenPort = port
 	s.cancel = cancel
 	hostDisp := listenIP
 	if hostDisp == "" {

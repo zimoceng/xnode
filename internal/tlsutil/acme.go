@@ -69,17 +69,19 @@ type CertInfo struct {
 // ACMEManager manages issuance, atomic PEM persistence, hot GetCertificate serving,
 // and background renewal (30 days before expiry) with ZERO node downtime.
 type ACMEManager struct {
-	opts         ACMEOptions
-	primary      string
-	certPath     string
-	keyPath      string
-	acctPath     string
-	logger       *slog.Logger
-	activeCert   atomic.Pointer[tls.Certificate]
-	renewMu      sync.Mutex
-	renewStarted atomic.Bool
-	refCount     int                // guarded by sharedACMEMu (M-7)
-	renewCancel  context.CancelFunc // guarded by sharedACMEMu (M-7)
+	opts           ACMEOptions
+	primary        string
+	certPath       string
+	keyPath        string
+	bundlePath     string
+	prevBundlePath string
+	acctPath       string
+	logger         *slog.Logger
+	activeCert     atomic.Pointer[tls.Certificate]
+	renewMu        sync.Mutex
+	renewStarted   atomic.Bool
+	refCount       int                // guarded by sharedACMEMu (M-7)
+	renewCancel    context.CancelFunc // guarded by sharedACMEMu (M-7)
 }
 
 // Process-wide shared manager registry keyed by normalized disk storage key (certDir + primaryDomain)
@@ -348,13 +350,16 @@ func NewACMEManager(opts ACMEOptions) (*ACMEManager, error) {
 
 	primary := opts.Domains[0]
 	cp, kp := CertPathsForDomain(opts.CertDir, primary)
+	base := strings.TrimSuffix(cp, ".crt")
 	return &ACMEManager{
-		opts:     opts,
-		primary:  primary,
-		certPath: cp,
-		keyPath:  kp,
-		acctPath: filepath.Join(filepath.Clean(opts.CertDir), "account.key"),
-		logger:   logger.With("component", "acme", "mode", mode, "domain", primary),
+		opts:           opts,
+		primary:        primary,
+		certPath:       cp,
+		keyPath:        kp,
+		bundlePath:     base + ".bundle.pem",
+		prevBundlePath: base + ".prev.bundle.pem",
+		acctPath:       filepath.Join(filepath.Clean(opts.CertDir), "account.key"),
+		logger:         logger.With("component", "acme", "mode", mode, "domain", primary),
 	}, nil
 }
 
@@ -455,9 +460,16 @@ func (m *ACMEManager) StartRenewLoop(ctx context.Context) {
 	}()
 }
 
-func (m *ACMEManager) loadValidDiskCert() (*tls.Certificate, *x509.Certificate, bool) {
-	cert, err := tls.LoadX509KeyPair(m.certPath, m.keyPath)
-	if err != nil || len(cert.Certificate) == 0 {
+func loadBundlePEM(path string) (tls.Certificate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.X509KeyPair(raw, raw)
+}
+
+func (m *ACMEManager) validateDiskCert(cert tls.Certificate) (*tls.Certificate, *x509.Certificate, bool) {
+	if len(cert.Certificate) == 0 {
 		return nil, nil, false
 	}
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
@@ -483,6 +495,33 @@ func (m *ACMEManager) loadValidDiskCert() (*tls.Certificate, *x509.Certificate, 
 	}
 	cert.Leaf = leaf
 	return &cert, leaf, true
+}
+
+// loadValidDiskCert loads the single-file atomic bundle first (immune to mid-rename key/cert
+// tearing, #9), then falls back to legacy .crt/.key and finally to the preserved previous generation.
+func (m *ACMEManager) loadValidDiskCert() (*tls.Certificate, *x509.Certificate, bool) {
+	if m.bundlePath != "" {
+		if cert, err := loadBundlePEM(m.bundlePath); err == nil {
+			if c, leaf, ok := m.validateDiskCert(cert); ok {
+				return c, leaf, true
+			}
+		}
+	}
+	if cert, err := tls.LoadX509KeyPair(m.certPath, m.keyPath); err == nil {
+		if c, leaf, ok := m.validateDiskCert(cert); ok {
+			return c, leaf, true
+		}
+	}
+	if m.prevBundlePath != "" {
+		if cert, err := loadBundlePEM(m.prevBundlePath); err == nil {
+			if c, leaf, ok := m.validateDiskCert(cert); ok {
+				m.logger.Warn("loaded previous generation ACME certificate bundle after primary cert check failed",
+					"expires", leaf.NotAfter.Format(time.RFC3339))
+				return c, leaf, true
+			}
+		}
+	}
+	return nil, nil, false
 }
 
 func (m *ACMEManager) obtainAndSave(ctx context.Context) (*tls.Certificate, *x509.Certificate, error) {
@@ -569,9 +608,45 @@ func (m *ACMEManager) obtainAndSave(ctx context.Context) (*tls.Certificate, *x50
 	}
 	tlsCert.Leaf = leaf
 
-	// Stage and fsync BOTH temp files before renaming either so disk-full failures never leave a mismatched pair (M-7).
+	// Preserve the previous valid generation before replacing primary bundle (#9).
+	if m.prevBundlePath != "" {
+		if prevRaw, err := os.ReadFile(m.bundlePath); err == nil && len(prevRaw) > 0 {
+			if prevCert, kErr := tls.X509KeyPair(prevRaw, prevRaw); kErr == nil {
+				if _, _, ok := m.validateDiskCert(prevCert); ok {
+					_ = atomicWriteFile(m.prevBundlePath, prevRaw, 0o600)
+				}
+			}
+		} else if oldCertRaw, cErr := os.ReadFile(m.certPath); cErr == nil {
+			if oldKeyRaw, kErr := os.ReadFile(m.keyPath); kErr == nil {
+				if prevCert, pErr := tls.X509KeyPair(oldCertRaw, oldKeyRaw); pErr == nil {
+					if _, _, ok := m.validateDiskCert(prevCert); ok {
+						var prevBuf bytes.Buffer
+						prevBuf.Write(oldCertRaw)
+						if !bytes.HasSuffix(oldCertRaw, []byte("\n")) {
+							prevBuf.WriteByte('\n')
+						}
+						prevBuf.Write(oldKeyRaw)
+						_ = atomicWriteFile(m.prevBundlePath, prevBuf.Bytes(), 0o600)
+					}
+				}
+			}
+		}
+	}
+
+	// Commit complete cert chain + private key in ONE single POSIX atomic rename (#9).
+	var bundleBuf bytes.Buffer
+	bundleBuf.Write(certPEM.Bytes())
+	if !bytes.HasSuffix(certPEM.Bytes(), []byte("\n")) {
+		bundleBuf.WriteByte('\n')
+	}
+	bundleBuf.Write(keyPEM)
+	if err := atomicWriteFile(m.bundlePath, bundleBuf.Bytes(), 0o600); err != nil {
+		return nil, nil, fmt.Errorf("persist atomic certificate bundle: %w", err)
+	}
+
+	// Also maintain legacy .crt/.key files for external tools & `xnode cert` inspection.
 	if err := atomicWritePair(m.keyPath, keyPEM, 0o600, m.certPath, certPEM.Bytes(), 0o644); err != nil {
-		return nil, nil, fmt.Errorf("persist issued keypair: %w", err)
+		m.logger.Warn("sync legacy cert/key files failed (atomic bundle is already committed)", "err", err)
 	}
 	return &tlsCert, leaf, nil
 }

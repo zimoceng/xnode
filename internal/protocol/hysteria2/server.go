@@ -38,6 +38,10 @@ type Server struct {
 	mu            sync.RWMutex
 	srv           hyserver.Server
 	rawConn       net.PacketConn
+	listenIP      string
+	listenPort    int
+	obfsMode      string
+	obfsPass      string
 	listenSummary string
 	streams       map[hyserver.HyStream]string // active stream -> user UUID
 	quicSessions  map[string]int               // user UUID -> active QUIC sessions
@@ -183,6 +187,10 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 	}
 	s.mu.Lock()
 	s.srv = srv
+	s.listenIP = listenIP
+	s.listenPort = port
+	s.obfsMode = obfsMode
+	s.obfsPass = obfsPass
 	s.listenSummary = fmt.Sprintf("%s:%d/UDP (Hysteria2/%s)", hostDisp, port, obfsDesc)
 	s.mu.Unlock()
 
@@ -255,7 +263,27 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
-func (s *Server) UpdateConfig(_ *panel.NodeConfigResp) error { return nil }
+func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
+	if nodeCfg == nil {
+		return nil
+	}
+	s.mu.RLock()
+	curIP, curPort := s.listenIP, s.listenPort
+	curObfs, curPass := s.obfsMode, s.obfsPass
+	s.mu.RUnlock()
+	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
+		return err
+	}
+	nextObfs := strings.ToLower(strings.TrimSpace(nodeCfg.Obfs))
+	nextPass := strings.TrimSpace(s.deps.NodeConfig.ObfsPassword)
+	if nextPass == "" {
+		nextPass = strings.TrimSpace(nodeCfg.ObfsPassword)
+	}
+	if curPort > 0 && (nextObfs != curObfs || nextPass != curPass) {
+		return fmt.Errorf("%w: hysteria2 obfs changed", protocol.ErrRestartRequired)
+	}
+	return nil
+}
 
 func (s *Server) ListenSummary() string {
 	s.mu.RLock()

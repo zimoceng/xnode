@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -306,5 +307,44 @@ func Test06AndP1_3_SeparateFreshnessTruncatedBodyAndAlive404(t *testing.T) {
 	out404 := c404.ReportDetailed(context.Background(), map[int][2]int64{1: {10, 20}}, map[int][]string{1: {"1.2.3.4"}})
 	if !out404.TrafficCommitted || !out404.AliveUnsupported || out404.AliveErr != nil {
 		t.Fatalf("expected TrafficCommitted=true AliveUnsupported=true AliveErr=nil, got %+v", out404)
+	}
+}
+
+// #4: HTTP 200 without an ETag header MUST clear the previously stored config ETag (A -> B untagged -> A).
+func Test04_UntaggedConfig200ClearsStaleETag(t *testing.T) {
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if phase.Load() == 1 {
+			_, _ = w.Write([]byte(`{"server_port":20002}`))
+			return
+		}
+		w.Header().Set("ETag", `"cfg-A"`)
+		if r.Header.Get("If-None-Match") == `"cfg-A"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write([]byte(`{"server_port":20001}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientOptions{PanelURL: srv.URL, Token: "tok", NodeID: 1, NodeType: "trojan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	phase.Store(0)
+	c1, err := c.FetchConfig(context.Background())
+	if err != nil || int(c1.ServerPort) != 20001 {
+		t.Fatalf("phase 0: got %+v err=%v", c1, err)
+	}
+	phase.Store(1)
+	c2, err := c.FetchConfig(context.Background())
+	if err != nil || int(c2.ServerPort) != 20002 {
+		t.Fatalf("phase 1: got %+v err=%v", c2, err)
+	}
+	phase.Store(2)
+	c3, err := c.FetchConfig(context.Background())
+	if err != nil || int(c3.ServerPort) != 20001 {
+		t.Fatalf("#4 REGRESSION: untagged config 200 kept stale ETag A! got=%+v err=%v", c3, err)
 	}
 }

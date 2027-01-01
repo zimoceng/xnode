@@ -302,3 +302,25 @@ func TestUUIDUserIDMigrationAndWaitDownload(t *testing.T) {
 		t.Fatalf("expected new ID 20 traffic {100,200}, got %+v", drained)
 	}
 }
+
+// #5: Stale self-reported alive count MUST expire after selfAliveTTL so another node genuinely
+// occupying the device slot is NOT indefinitely masked!
+func Test05_SelfAliveDeductionExpiresAfterTTL(t *testing.T) {
+	m := NewManager(Options{EnforceDeviceLimit: true, MaxConns: 100, MaxConnsPerUser: 10})
+	m.selfAliveTTL = 50 * time.Millisecond
+	m.SyncUsers([]UserSpec{{ID: 42, UUID: "u42", DeviceLimit: 1}})
+
+	m.ConfirmAliveReported(map[int]int{42: 1})
+	m.UpdateRemoteAlive(map[int]int{42: 1})
+
+	// Immediately after reporting, self-deduction allows same-node IP switch.
+	if err := m.CheckDeviceLimit("u42", "198.51.100.2:1000"); err != nil {
+		t.Fatalf("expected handoff within selfAliveTTL, got: %v", err)
+	}
+
+	// After selfAliveTTL elapses, remoteAlive=1 reflects another node -> MUST reject!
+	time.Sleep(80 * time.Millisecond)
+	if err := m.CheckDeviceLimit("u42", "198.51.100.2:1000"); err == nil {
+		t.Fatalf("#5 REGRESSION: stale self-deduction masked another node past selfAliveTTL!")
+	}
+}
