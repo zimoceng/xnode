@@ -323,9 +323,14 @@ func (r *Router) ResolveAll(ctx context.Context, host string) ([]net.IP, error) 
 		return cloneIPs(entry.ips), nil
 	}
 
-	// Deduplicate concurrent misses via singleflight. The upstream query runs under an independent
-	// bounded background context with defer cleanup so a canceled leader or panic NEVER poisons
-	// concurrent followers or freezes cacheKey permanently (H-7).
+	return r.doSingleflight(ctx, cacheKey, func(bgCtx context.Context) ([]net.IP, error) {
+		return r.resolveUncached(bgCtx, dom, gid, unlockServer, cacheKey)
+	})
+}
+
+// doSingleflight deduplicates concurrent cache misses with an independent bounded background
+// context so a canceled leader or panic NEVER poisons concurrent followers (H-7).
+func (r *Router) doSingleflight(ctx context.Context, cacheKey string, fn func(context.Context) ([]net.IP, error)) ([]net.IP, error) {
 	r.mu.Lock()
 	if call, ok := r.inflight[cacheKey]; ok {
 		r.mu.Unlock()
@@ -359,7 +364,7 @@ func (r *Router) ResolveAll(ctx context.Context, host string) ([]net.IP, error) 
 		}
 		bgCtx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
-		call.ips, call.err = r.resolveUncached(bgCtx, dom, gid, unlockServer, cacheKey)
+		call.ips, call.err = fn(bgCtx)
 	}()
 
 	select {
@@ -370,8 +375,9 @@ func (r *Router) ResolveAll(ctx context.Context, host string) ([]net.IP, error) 
 	}
 }
 
-// ResolveAllDualStack resolves BOTH IPv4 (A) and IPv6 (AAAA) records without early-returning
-// on prefer_ipv4/prefer_ipv6, used by Fail-Closed SOCKS5 chain SSRF pre-checks (M-8).
+// ResolveAllDualStack resolves BOTH IPv4 (A) and IPv6 (AAAA) records with singleflight
+// deduplication and without early-returning on prefer_ipv4/prefer_ipv6, used by Fail-Closed
+// SOCKS5 chain SSRF pre-checks (M-8).
 func (r *Router) ResolveAllDualStack(ctx context.Context, host string) ([]net.IP, error) {
 	host = strings.TrimSpace(host)
 	if ip := net.ParseIP(host); ip != nil {
@@ -392,6 +398,13 @@ func (r *Router) ResolveAllDualStack(ctx context.Context, host string) ([]net.IP
 		return cloneIPs(entry.ips), nil
 	}
 
+	return r.doSingleflight(ctx, cacheKey, func(bgCtx context.Context) ([]net.IP, error) {
+		return r.resolveDualUncached(bgCtx, dom, gid, unlockServer, cacheKey)
+	})
+}
+
+func (r *Router) resolveDualUncached(ctx context.Context, dom string, gid int, unlockServer, cacheKey string) ([]net.IP, error) {
+	now := time.Now()
 	strategy := r.strategy
 	var upstreams []string
 	if gid > 0 {
@@ -439,7 +452,7 @@ func (r *Router) ResolveAllDualStack(ctx context.Context, host string) ([]net.IP
 	}
 	ttl = r.clampTTL(ttl)
 	r.storeCache(cacheKey, cacheEntry{ips: ips, expiresAt: now.Add(ttl)})
-	return cloneIPs(ips), nil
+	return ips, nil
 }
 
 func (r *Router) resolveUncached(ctx context.Context, dom string, gid int, unlockServer, cacheKey string) ([]net.IP, error) {
@@ -542,6 +555,85 @@ func (r *Router) queryUpstreams(ctx context.Context, dom string, servers []strin
 		}
 	}
 
+	type qtResult struct {
+		ips        []net.IP
+		ttl        time.Duration
+		hasTTL     bool
+		authEmpty  bool
+		sawAuth    bool
+		lastErr    error
+	}
+	queryOneType := func(qt dnsmessage.Type) qtResult {
+		var res qtResult
+		for _, srv := range servers {
+			sCtx, cancel := context.WithTimeout(ctx, perServerTimeout)
+			ips, ttl, err := exchangeDNS(sCtx, srv, dom, qt)
+			cancel()
+			if err == nil && len(ips) > 0 {
+				res.ips = ips
+				res.ttl = ttl
+				res.hasTTL = true
+				return res
+			}
+			if errors.Is(err, errAuthoritativeEmpty) {
+				res.authEmpty = true
+				res.sawAuth = true
+				res.lastErr = err
+				return res // authoritative NXDOMAIN/NODATA from healthy resolver; no need to hammer backup for same qtype
+			}
+			if err != nil {
+				res.lastErr = err
+			}
+		}
+		return res
+	}
+
+	// When both A and AAAA are always required (dual_all / inherited system unlock), query both
+	// record types concurrently while preserving deterministic [A..., AAAA...] order!
+	if len(qtypes) > 1 && (strategy == "dual_all" || strategy == "system") {
+		results := make([]qtResult, len(qtypes))
+		var wg sync.WaitGroup
+		wg.Add(len(qtypes))
+		for idx, qt := range qtypes {
+			go func(i int, q dnsmessage.Type) {
+				defer wg.Done()
+				results[i] = queryOneType(q)
+			}(idx, qt)
+		}
+		wg.Wait()
+
+		var (
+			allIPs        []net.IP
+			minTTL        time.Duration
+			hasTTL        bool
+			lastErr       error
+			allAuthEmpty  = true
+			sawAuthAnswer = false
+		)
+		for _, res := range results {
+			if len(res.ips) > 0 {
+				allIPs = append(allIPs, res.ips...)
+				if res.hasTTL && (!hasTTL || res.ttl < minTTL) {
+					minTTL = res.ttl
+					hasTTL = true
+				}
+			}
+			if res.sawAuth {
+				sawAuthAnswer = true
+			}
+			if !res.authEmpty {
+				allAuthEmpty = false
+			}
+			if res.lastErr != nil {
+				lastErr = res.lastErr
+			}
+		}
+		if len(allIPs) > 0 {
+			return orderIPs(allIPs, strategy), minTTL, false, nil
+		}
+		return nil, 0, sawAuthAnswer && allAuthEmpty, lastErr
+	}
+
 	var (
 		allIPs        []net.IP
 		minTTL        time.Duration
@@ -551,36 +643,27 @@ func (r *Router) queryUpstreams(ctx context.Context, dom string, servers []strin
 		sawAuthAnswer = false
 	)
 	for _, qt := range qtypes {
-		qtGotAuthEmpty := false
-		for _, srv := range servers {
-			sCtx, cancel := context.WithTimeout(ctx, perServerTimeout)
-			ips, ttl, err := exchangeDNS(sCtx, srv, dom, qt)
-			cancel()
-			if err == nil && len(ips) > 0 {
-				allIPs = append(allIPs, ips...)
-				if !hasTTL || ttl < minTTL {
-					minTTL = ttl
-					hasTTL = true
-				}
-				if (strategy == "prefer_ipv4" && qt == dnsmessage.TypeA) ||
-					(strategy == "prefer_ipv6" && qt == dnsmessage.TypeAAAA) ||
-					strategy == "ipv4_only" {
-					return orderIPs(allIPs, strategy), minTTL, false, nil
-				}
-				break
+		res := queryOneType(qt)
+		if len(res.ips) > 0 {
+			allIPs = append(allIPs, res.ips...)
+			if res.hasTTL && (!hasTTL || res.ttl < minTTL) {
+				minTTL = res.ttl
+				hasTTL = true
 			}
-			if errors.Is(err, errAuthoritativeEmpty) {
-				qtGotAuthEmpty = true
-				sawAuthAnswer = true
-				lastErr = err
-				break // authoritative NXDOMAIN/NODATA from healthy resolver; no need to hammer backup for same qtype
-			}
-			if err != nil {
-				lastErr = err
+			if (strategy == "prefer_ipv4" && qt == dnsmessage.TypeA) ||
+				(strategy == "prefer_ipv6" && qt == dnsmessage.TypeAAAA) ||
+				strategy == "ipv4_only" {
+				return orderIPs(allIPs, strategy), minTTL, false, nil
 			}
 		}
-		if !qtGotAuthEmpty {
+		if res.sawAuth {
+			sawAuthAnswer = true
+		}
+		if !res.authEmpty {
 			allAuthEmpty = false
+		}
+		if res.lastErr != nil {
+			lastErr = res.lastErr
 		}
 	}
 	if len(allIPs) > 0 {

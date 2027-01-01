@@ -252,9 +252,11 @@ type aliveListResp struct {
 	Alive aliveMap `json:"alive"`
 }
 
-// ReportOutcome distinguishes traffic push success from alive push errors to prevent double-billing (P1-2).
+// ReportOutcome distinguishes traffic push success, /alive 404 unsupported, and alive push errors
+// to prevent double-billing and false alive confirmation (P1-2, P1-3).
 type ReportOutcome struct {
 	TrafficCommitted bool
+	AliveUnsupported bool
 	AliveErr         error
 	Err              error
 }
@@ -614,7 +616,10 @@ func (c *Client) reportV1Detailed(ctx context.Context, traffic map[int][2]int64,
 		for uid, ips := range alive {
 			payload[strconv.Itoa(uid)] = ips
 		}
-		if err := c.postJSON(ctx, c.buildURL("/api/v1/server/UniProxy/alive"), payload); err != nil && !isNotFoundErr(err) {
+		if err := c.postJSON(ctx, c.buildURL("/api/v1/server/UniProxy/alive"), payload); err != nil {
+			if isNotFoundErr(err) {
+				return ReportOutcome{TrafficCommitted: trafficCommitted, AliveUnsupported: true}
+			}
 			// Traffic is ALREADY committed on panel; return AliveErr separately so caller does NOT retry traffic!
 			return ReportOutcome{TrafficCommitted: trafficCommitted, AliveErr: err}
 		}
@@ -690,7 +695,10 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, payload any) err
 		return c.sanitizeHTTPError(err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return fmt.Errorf("read response on %s (HTTP %d): %w", endpointNoQuery(endpoint), resp.StatusCode, c.sanitizeHTTPError(readErr))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &httpStatusError{code: resp.StatusCode, body: c.redactToken(snippet(body))}
 	}

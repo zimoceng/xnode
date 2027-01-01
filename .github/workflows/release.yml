@@ -41,8 +41,14 @@ jobs:
         run: |
           bash -n scripts/install.sh
           bash -n scripts/xnode.sh
-          shellcheck -S warning scripts/install.sh scripts/xnode.sh
+          bash -n scripts/test_scripts.sh
+          shellcheck -S warning scripts/install.sh scripts/xnode.sh scripts/test_scripts.sh
           ! grep -rn $'\r' scripts/ configs/
+
+      - name: Run install/rollback 7-scenario and xnode CLI test suite
+        run: |
+          go build -trimpath -ldflags "-X main.gitCommit=${GITHUB_SHA::7}" -o /tmp/xnode-test-bin ./cmd/xiaov2b-node
+          bash scripts/test_scripts.sh /tmp/xnode-test-bin
 
       - name: Cross-compile static Linux binaries and generate unified SHA-256 checksums
         env:
@@ -50,8 +56,9 @@ jobs:
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME:-dev}"
+          COMMIT="${GITHUB_SHA::7}"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LDFLAGS="-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME}"
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.gitCommit=${COMMIT} -X main.buildTime=${BUILD_TIME}"
 
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/xiaov2b-node-linux-amd64 ./cmd/xiaov2b-node
           GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/xiaov2b-node-linux-arm64 ./cmd/xiaov2b-node

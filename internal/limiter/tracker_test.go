@@ -256,3 +256,49 @@ func TestM8AndH12_ReleaseUDPRacePendingAliveAndCheckDeviceLimit(t *testing.T) {
 		t.Fatalf("M-8: after ConfirmAliveReported, self-deduction should allow IP handoff, got %v", err)
 	}
 }
+
+// Panel UUID->UserID migration MUST salvage old ID traffic and bill new sessions to the new ID;
+// WaitDownload + AddDownloadOnly separates pacing from post-write accounting.
+func TestUUIDUserIDMigrationAndWaitDownload(t *testing.T) {
+	m := NewManager(Options{MaxConns: 100, MaxConnsPerUser: 10})
+	m.SyncUsers([]UserSpec{{ID: 10, UUID: "mig-uuid"}})
+
+	oldCloser := &stubCloser{}
+	hOld, err := m.RegisterConn("mig-uuid", "198.51.100.1:1001", oldCloser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hOld.AddUploadOnly(500)
+	hOld.AddDownloadOnly(700)
+
+	// Reassign same UUID from user ID 10 -> 20
+	added, removed, updated := m.SyncUsers([]UserSpec{{ID: 20, UUID: "mig-uuid"}})
+	if added != 0 || removed != 0 || updated != 1 {
+		t.Fatalf("expected updated=1 on UUID ID migration, got added=%d removed=%d updated=%d", added, removed, updated)
+	}
+	hOld.Release()
+
+	hNew, err := m.RegisterConn("mig-uuid", "198.51.100.1:1002", &stubCloser{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hNew.UserID() != 20 {
+		t.Fatalf("expected migrated UserID=20, got %d", hNew.UserID())
+	}
+	if err := hNew.WaitDownload(context.Background(), 200); err != nil {
+		t.Fatal(err)
+	}
+	// Verify WaitDownload alone did NOT bill bytes yet!
+	if drained := m.DrainTraffic(); drained[20] != ([2]int64{}) {
+		t.Fatalf("WaitDownload must not account bytes before write: got %+v", drained[20])
+	} else if drained[10] != ([2]int64{500, 700}) {
+		t.Fatalf("expected salvaged old ID 10 traffic {500,700}, got %+v", drained[10])
+	}
+	hNew.AddUploadOnly(100)
+	hNew.AddDownloadOnly(200)
+	hNew.Release()
+
+	if drained := m.DrainTraffic(); drained[20] != ([2]int64{100, 200}) {
+		t.Fatalf("expected new ID 20 traffic {100,200}, got %+v", drained)
+	}
+}

@@ -245,3 +245,66 @@ func TestH6AndM15_RedirectHardeningHTMLRejectionAndErrorWrapping(t *testing.T) {
 		t.Fatalf("M-15 REGRESSION: token leaked in wrapped error: %v", wrapped)
 	}
 }
+
+// #06 & P1-3: Independent config/users snapshot freshness expiration, truncated 200 response read
+// failure fail-closed, and explicit AliveUnsupported on /alive 404.
+func Test06AndP1_3_SeparateFreshnessTruncatedBodyAndAlive404(t *testing.T) {
+	dir := t.TempDir()
+	store := NewSnapshotStore(dir, "https://panel.test", "vless", 11, "hmac-secret", 2*time.Second)
+	cfg := &NodeConfigResp{ServerPort: 443}
+	users := []User{{ID: 1, UUID: "u1"}}
+
+	// 1. Fresh users MUST NOT mask an expired config timestamp!
+	now := time.Now().UTC()
+	if err := store.SaveWithFreshness(cfg, users, now.Add(-10*time.Second), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(); !errors.Is(err, ErrSnapshotExpired) {
+		t.Fatalf("#06 REGRESSION: fresh users masked expired config! err=%v", err)
+	}
+
+	// 2. Fresh config MUST NOT mask an expired users timestamp!
+	if err := store.SaveWithFreshness(cfg, users, now, now.Add(-10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(); !errors.Is(err, ErrSnapshotExpired) {
+		t.Fatalf("#06 REGRESSION: fresh config masked expired users! err=%v", err)
+	}
+
+	// 3. Truncated 200 OK body on /push (io.ReadAll ErrUnexpectedEOF) MUST fail closed!
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		conn, bufw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = bufw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"da")
+		_ = bufw.Flush()
+		_ = conn.Close()
+	}))
+	defer truncSrv.Close()
+	cTrunc, _ := NewClient(ClientOptions{PanelURL: truncSrv.URL, Token: "tok", NodeID: 1, NodeType: "vless", ReportMode: "v1"})
+	outTrunc := cTrunc.ReportDetailed(context.Background(), map[int][2]int64{1: {100, 200}}, nil)
+	if outTrunc.TrafficCommitted || outTrunc.Err == nil {
+		t.Fatalf("P1-3 REGRESSION: truncated 200 body must fail closed! out=%+v", outTrunc)
+	}
+
+	// 4. /alive returning 404 MUST set AliveUnsupported=true while preserving TrafficCommitted=true!
+	a404Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/server/UniProxy/push" {
+			_, _ = w.Write([]byte(`{"data":true}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer a404Srv.Close()
+	c404, _ := NewClient(ClientOptions{PanelURL: a404Srv.URL, Token: "tok", NodeID: 1, NodeType: "vless", ReportMode: "v1"})
+	out404 := c404.ReportDetailed(context.Background(), map[int][2]int64{1: {10, 20}}, map[int][]string{1: {"1.2.3.4"}})
+	if !out404.TrafficCommitted || !out404.AliveUnsupported || out404.AliveErr != nil {
+		t.Fatalf("expected TrafficCommitted=true AliveUnsupported=true AliveErr=nil, got %+v", out404)
+	}
+}

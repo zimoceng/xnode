@@ -5,18 +5,39 @@ set -euo pipefail
 # 特性: 不可变 Release Tag 锁定 + Fail-Closed SHA-256 校验 + 预检(-v/-check) + 失败自动回滚
 
 SERVICE_NAME="xiaov2b-node"
-BIN_PATH="/usr/local/bin/xiaov2b-node"
-CLI_PATH="/usr/local/bin/xnode"
-CONF_DIR="/etc/xiaov2b-node"
-CONF_FILE="${CONF_DIR}/config.yml"
-CACHE_DIR="/var/lib/xiaov2b-node/cache"
-CERT_DIR="/var/lib/xiaov2b-node/certs"
-UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+TEST_SANDBOX="false"
+if [[ -n "${XNODE_TEST_ROOT:-}" ]]; then
+  if [[ $EUID -eq 0 ]]; then
+    echo "[ERROR] XNODE_TEST_ROOT 仅限非 root 隔离测试环境使用，禁止 root 生产环境设置" >&2
+    exit 1
+  fi
+  TEST_SANDBOX="true"
+  BIN_PATH="${XNODE_TEST_ROOT}/usr/local/bin/xiaov2b-node"
+  CLI_PATH="${XNODE_TEST_ROOT}/usr/local/bin/xnode"
+  CONF_DIR="${XNODE_TEST_ROOT}/etc/xiaov2b-node"
+  CONF_FILE="${CONF_DIR}/config.yml"
+  CACHE_DIR="${XNODE_TEST_ROOT}/var/lib/xiaov2b-node/cache"
+  CERT_DIR="${XNODE_TEST_ROOT}/var/lib/xiaov2b-node/certs"
+  UNIT_FILE="${XNODE_TEST_ROOT}/etc/systemd/system/${SERVICE_NAME}.service"
+  LOCK_FILE="${XNODE_TEST_ROOT}/run/${SERVICE_NAME}-upgrade.lock"
+  READY_SLEEP="${XNODE_TEST_READY_SLEEP:-0}"
+else
+  BIN_PATH="/usr/local/bin/xiaov2b-node"
+  CLI_PATH="/usr/local/bin/xnode"
+  CONF_DIR="/etc/xiaov2b-node"
+  CONF_FILE="${CONF_DIR}/config.yml"
+  CACHE_DIR="/var/lib/xiaov2b-node/cache"
+  CERT_DIR="/var/lib/xiaov2b-node/certs"
+  UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+  LOCK_FILE="/run/${SERVICE_NAME}-upgrade.lock"
+  READY_SLEEP="1"
+fi
 
 DEFAULT_REPO="zimoceng/xnode"
 GH_REPO="${DEFAULT_REPO}"
 VERSION="latest"
-GH_TOKEN=""
+# 保留调用方设置的 GH_TOKEN；优先级: --gh-token > GH_TOKEN > GITHUB_TOKEN
+GH_TOKEN="${GH_TOKEN:-}"
 DOWNLOAD_URL=""
 LOCAL_BINARY=""
 CONFIG_SOURCE=""
@@ -60,9 +81,19 @@ done
 
 GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 
-if [[ $EUID -ne 0 ]]; then
+if [[ "$TEST_SANDBOX" != "true" && $EUID -ne 0 ]]; then
   echo "[ERROR] 请使用 root 权限运行本脚本" >&2
   exit 1
+fi
+
+# 获取独占升级锁，防止并发安装/升级交错覆盖文件
+mkdir -p "$(dirname "$LOCK_FILE")"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "[ERROR] 检测到另一个 ${SERVICE_NAME} 安装/升级进程正在运行，已中止以防并发覆盖。" >&2
+    exit 1
+  fi
 fi
 
 if [[ ! "$GH_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
@@ -87,6 +118,32 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
 TMP_BIN="${TMP_DIR}/${ASSET_NAME}"
 TMP_SUMS="${TMP_DIR}/sha256sums.txt"
+TMP_CLI_READY=""
+
+safe_install() {
+  local mode="$1" owner="$2" group="$3" src="$4" dst="$5"
+  mkdir -p "$(dirname "$dst")"
+  if [[ "$TEST_SANDBOX" == "true" ]]; then
+    install -m "$mode" "$src" "$dst"
+  else
+    install -m "$mode" -o "$owner" -g "$group" "$src" "$dst"
+  fi
+}
+
+# 使用 Go 解析生效 YAML 字段判断是否存在未替换的占位密钥（忽略所有注释行，P1-1）
+# 返回码: 0=已配置真实密钥, 2=存在生效占位符, 1=配置文件解析或校验出错
+check_config_placeholder() {
+  local bin="$1" cfg="$2"
+  local err_out rc=0
+  err_out="$("$bin" -check-placeholder -c "$cfg" 2>&1)" || rc=$?
+  if [[ "$rc" -eq 2 && "$err_out" == *"flag provided but not defined"* ]]; then
+    if grep -Ev '^[[:space:]]*#' "$cfg" 2>/dev/null | grep -q "REPLACE_WITH_YOUR_TOKEN"; then
+      return 2
+    fi
+    return 0
+  fi
+  return "$rc"
+}
 
 compute_sha256() {
   local file="$1"
@@ -246,7 +303,7 @@ download_from_github() {
   verify_sha256_strict "$TMP_BIN" "$ASSET_NAME" "$TMP_SUMS"
 }
 
-echo "=== 1. 获取并离线预检 xiaov2b-node (${GOARCH}) ==="
+echo "=== 1. 暂存并离线预检整套发布资产 (${GOARCH}，切换前不修改任何现网文件) ==="
 if [[ -n "$LOCAL_BINARY" ]]; then
   if [[ ! -f "$LOCAL_BINARY" ]]; then
     echo "[ERROR] 找不到本地二进制文件: $LOCAL_BINARY" >&2
@@ -262,30 +319,8 @@ fi
 
 chmod 0755 "$TMP_BIN"
 
-# 停服/覆盖前必须先在临时路径执行 -v 与 -check 预检，防止损坏包打挂现网！
-if ! "$TMP_BIN" -v; then
-  echo "[ERROR] 新二进制预检 (-v) 失败，已中止安装，现网服务未受任何影响！" >&2
-  exit 1
-fi
-if [[ -f "$CONF_FILE" ]] && ! grep -q "REPLACE_WITH_YOUR_TOKEN" "$CONF_FILE" 2>/dev/null; then
-  echo "正在使用新二进制离线预检现网配置 (${CONF_FILE})..."
-  if ! "$TMP_BIN" -check -c "$CONF_FILE"; then
-    echo "[ERROR] 新版本二进制校验现网配置失败！已中止升级并保持现网运行不受影响。" >&2
-    exit 1
-  fi
-fi
-
-# 备份旧版本以支持自动回滚，随后原子替换二进制
-HAS_PREV="false"
-if [[ -f "$BIN_PATH" ]]; then
-  install -m 0755 "$BIN_PATH" "${BIN_PATH}.prev"
-  HAS_PREV="true"
-fi
-install -m 0755 "$TMP_BIN" "${BIN_PATH}.new"
-mv -f "${BIN_PATH}.new" "$BIN_PATH"
-
-HAS_PREV_CLI="false"
-install_cli_panel() {
+# 在触碰任何现网文件之前，先完整暂存并校验 xnode.sh（杜绝 CLI 下载失败导致新主程序+旧CLI混用，P1-1）
+stage_cli_panel() {
   local script_dir cli_tmp src_path
   cli_tmp="${TMP_DIR}/xnode.sh"
   src_path="${BASH_SOURCE[0]:-}"
@@ -294,7 +329,7 @@ install_cli_panel() {
     script_dir="$(cd "$(dirname "$src_path")" 2>/dev/null && pwd || true)"
   fi
 
-  if [[ -n "$script_dir" && -f "${script_dir}/xnode.sh" && ! -L "${script_dir}/xnode.sh" ]]; then
+  if [[ "$TEST_SANDBOX" != "true" && -n "$script_dir" && -f "${script_dir}/xnode.sh" && ! -L "${script_dir}/xnode.sh" ]]; then
     if is_trusted_local_dir "$script_dir"; then
       cp "${script_dir}/xnode.sh" "$cli_tmp"
     else
@@ -321,7 +356,7 @@ install_cli_panel() {
       "https://api.github.com/repos/${GH_REPO}/releases/assets/${cli_asset_id}"
     verify_sha256_strict "$cli_tmp" "xnode.sh" "$TMP_SUMS"
   elif [[ ! -s "$cli_tmp" && -n "$RESOLVED_TAG" ]]; then
-    # 严格从同一不可变 Release Tag 下载并无条件 Fail-Closed SHA-256 校验（H-8）
+    # 严格从同一 Release Tag 下载并无条件 Fail-Closed SHA-256 校验（H-8）
     curl -qfsSL --retry 3 --connect-timeout 15 --proto '=https' \
       -o "$cli_tmp" "https://github.com/${GH_REPO}/releases/download/${RESOLVED_TAG}/xnode.sh"
     verify_sha256_strict "$cli_tmp" "xnode.sh" "$TMP_SUMS"
@@ -330,29 +365,96 @@ install_cli_panel() {
   if [[ -s "$cli_tmp" ]]; then
     tr -d '\r' < "$cli_tmp" > "${cli_tmp}.lf"
     bash -n "${cli_tmp}.lf"
-    if [[ -f "$CLI_PATH" ]]; then
-      install -m 0755 "$CLI_PATH" "${CLI_PATH}.prev"
-      HAS_PREV_CLI="true"
-    fi
-    install -m 0755 "${cli_tmp}.lf" "${CLI_PATH}.new"
-    mv -f "${CLI_PATH}.new" "$CLI_PATH"
-    echo "已安装终端控制面板命令: ${CLI_PATH}（输入 xnode 即可呼出）"
+    TMP_CLI_READY="${cli_tmp}.lf"
   else
     echo "[WARN] 未安装/更新 xnode.sh 控制面板（本地安装模式请手动复制 scripts/xnode.sh）" >&2
   fi
 }
 
-install_cli_panel
+stage_cli_panel
 
-echo "=== 2. 创建系统运行用户、配置与冷启动缓存目录 ==="
-if ! id -u "$SERVICE_NAME" >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_NAME"
+# 停服/覆盖前必须先在临时路径执行 -v 与实际目标配置的 -check 预检，防止损坏包或非法配置影响现网！
+if ! "$TMP_BIN" -v; then
+  echo "[ERROR] 新二进制预检 (-v) 失败，已中止安装，现网服务与文件未受任何影响！" >&2
+  exit 1
 fi
-mkdir -p "${CONF_DIR}/rules" "${CONF_DIR}/certs" "${CACHE_DIR}" "${CERT_DIR}"
-chown -R root:"$SERVICE_NAME" "$CONF_DIR"
-chmod 0750 "$CONF_DIR" "${CONF_DIR}/rules" "${CONF_DIR}/certs"
-chown -R "${SERVICE_NAME}:${SERVICE_NAME}" "/var/lib/xiaov2b-node"
-chmod 0750 "/var/lib/xiaov2b-node" "${CACHE_DIR}" "${CERT_DIR}"
+
+EFFECTIVE_PREFLIGHT_CONF=""
+if [[ -n "$CONFIG_SOURCE" ]]; then
+  if [[ ! -f "$CONFIG_SOURCE" ]]; then
+    echo "[ERROR] 找不到 --config 指定的配置文件: ${CONFIG_SOURCE}" >&2
+    exit 1
+  fi
+  EFFECTIVE_PREFLIGHT_CONF="$CONFIG_SOURCE"
+elif [[ -f "$CONF_FILE" ]]; then
+  EFFECTIVE_PREFLIGHT_CONF="$CONF_FILE"
+fi
+
+if [[ -n "$EFFECTIVE_PREFLIGHT_CONF" ]]; then
+  preflight_ph_rc=0
+  check_config_placeholder "$TMP_BIN" "$EFFECTIVE_PREFLIGHT_CONF" || preflight_ph_rc=$?
+  if [[ "$preflight_ph_rc" -eq 0 ]]; then
+    echo "正在使用新二进制离线预检目标配置 (${EFFECTIVE_PREFLIGHT_CONF})..."
+    if ! "$TMP_BIN" -check -c "$EFFECTIVE_PREFLIGHT_CONF"; then
+      echo "[ERROR] 新版本二进制校验目标配置失败！已中止升级，现网文件与服务未受任何影响。" >&2
+      exit 1
+    fi
+  elif [[ "$preflight_ph_rc" -eq 2 ]]; then
+    echo "[INFO] 目标配置 (${EFFECTIVE_PREFLIGHT_CONF}) 仍包含生效模板占位密钥，跳过预检。"
+  else
+    echo "[ERROR] 目标配置 (${EFFECTIVE_PREFLIGHT_CONF}) YAML 解析失败！详细错误如下：" >&2
+    "$TMP_BIN" -check -c "$EFFECTIVE_PREFLIGHT_CONF" || true
+    exit 1
+  fi
+fi
+
+echo "=== 2. 备份现网文件、准备目录并原子切换 ==="
+if [[ "$TEST_SANDBOX" != "true" ]]; then
+  if ! id -u "$SERVICE_NAME" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_NAME"
+  fi
+fi
+mkdir -p "$(dirname "$BIN_PATH")" "$(dirname "$CLI_PATH")" "$(dirname "$UNIT_FILE")" \
+  "${CONF_DIR}/rules" "${CONF_DIR}/certs" "${CACHE_DIR}" "${CERT_DIR}"
+if [[ "$TEST_SANDBOX" != "true" ]]; then
+  chown -R root:"$SERVICE_NAME" "$CONF_DIR"
+  chmod 0750 "$CONF_DIR" "${CONF_DIR}/rules" "${CONF_DIR}/certs"
+  chown -R "${SERVICE_NAME}:${SERVICE_NAME}" "/var/lib/xiaov2b-node"
+  chmod 0750 "/var/lib/xiaov2b-node" "${CACHE_DIR}" "${CERT_DIR}"
+fi
+
+# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元），支持完整回滚
+HAS_PREV_BIN="false"
+HAS_PREV_CLI="false"
+HAS_PREV_CONF="false"
+HAS_PREV_UNIT="false"
+CONF_CREATED_NEW="false"
+
+if [[ -f "$BIN_PATH" ]]; then
+  safe_install 0755 root root "$BIN_PATH" "${BIN_PATH}.prev"
+  HAS_PREV_BIN="true"
+fi
+if [[ -n "$TMP_CLI_READY" && -f "$CLI_PATH" ]]; then
+  safe_install 0755 root root "$CLI_PATH" "${CLI_PATH}.prev"
+  HAS_PREV_CLI="true"
+fi
+if [[ -f "$CONF_FILE" ]]; then
+  safe_install 0640 root "$SERVICE_NAME" "$CONF_FILE" "${CONF_FILE}.prev"
+  HAS_PREV_CONF="true"
+fi
+if [[ -f "$UNIT_FILE" ]]; then
+  safe_install 0644 root root "$UNIT_FILE" "${UNIT_FILE}.prev"
+  HAS_PREV_UNIT="true"
+fi
+
+# 原子切换二进制与控制面板
+safe_install 0755 root root "$TMP_BIN" "${BIN_PATH}.new"
+mv -f "${BIN_PATH}.new" "$BIN_PATH"
+if [[ -n "$TMP_CLI_READY" ]]; then
+  safe_install 0755 root root "$TMP_CLI_READY" "${CLI_PATH}.new"
+  mv -f "${CLI_PATH}.new" "$CLI_PATH"
+  echo "已安装终端控制面板命令: ${CLI_PATH}（输入 xnode 即可呼出）"
+fi
 
 if [[ ! -f "${CONF_DIR}/rules/streaming.example.list" ]]; then
   cat > "${TMP_DIR}/streaming.example.list" <<'EOF'
@@ -366,12 +468,17 @@ DOMAIN-SUFFIX,chatgpt.com
 DOMAIN-SUFFIX,claude.ai
 DOMAIN-SUFFIX,anthropic.com
 EOF
-  install -m 0640 -o root -g "$SERVICE_NAME" "${TMP_DIR}/streaming.example.list" "${CONF_DIR}/rules/streaming.example.list"
+  safe_install 0640 root "$SERVICE_NAME" "${TMP_DIR}/streaming.example.list" "${CONF_DIR}/rules/streaming.example.list"
 fi
 
 if [[ -n "$CONFIG_SOURCE" && -f "$CONFIG_SOURCE" ]]; then
-  install -m 0640 -o root -g "$SERVICE_NAME" "$CONFIG_SOURCE" "$CONF_FILE"
+  if [[ "$HAS_PREV_CONF" != "true" ]]; then
+    CONF_CREATED_NEW="true"
+  fi
+  safe_install 0640 root "$SERVICE_NAME" "$CONFIG_SOURCE" "${CONF_FILE}.new"
+  mv -f "${CONF_FILE}.new" "$CONF_FILE"
 elif [[ ! -f "$CONF_FILE" ]]; then
+  CONF_CREATED_NEW="true"
   MEM_LIMIT="$(detect_gomemlimit)"
   cat > "${TMP_DIR}/config.yml" <<EOF
 # xiaov2b-node 多协议配置文件（运行 \`xnode add\` 可用向导交互添加节点，\`xnode reality-key\` 生成 REALITY 密钥）
@@ -435,7 +542,8 @@ nodes:
     block_bt: true
     enforce_device_limit: true
 EOF
-  install -m 0640 -o root -g "$SERVICE_NAME" "${TMP_DIR}/config.yml" "$CONF_FILE"
+  safe_install 0640 root "$SERVICE_NAME" "${TMP_DIR}/config.yml" "${CONF_FILE}.new"
+  mv -f "${CONF_FILE}.new" "$CONF_FILE"
   echo "[TIP] 已生成多协议模板配置 ${CONF_FILE}（已根据本机内存自动设为 gomemlimit=${MEM_LIMIT}），请输入 xnode 进入交互向导"
 fi
 
@@ -478,12 +586,8 @@ ReadOnlyPaths=${CONF_DIR}
 [Install]
 WantedBy=multi-user.target
 EOF
-HAS_PREV_UNIT="false"
-if [[ -f "$UNIT_FILE" ]]; then
-  install -m 0644 -o root -g root "$UNIT_FILE" "${UNIT_FILE}.prev"
-  HAS_PREV_UNIT="true"
-fi
-install -m 0644 -o root -g root "${TMP_DIR}/${SERVICE_NAME}.service" "$UNIT_FILE"
+safe_install 0644 root root "${TMP_DIR}/${SERVICE_NAME}.service" "${UNIT_FILE}.new"
+mv -f "${UNIT_FILE}.new" "$UNIT_FILE"
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
@@ -503,43 +607,77 @@ if [[ "$CC" != "bbr" || "$QDISC" != "fq" ]]; then
   echo "[WARN] 建议开启 BBR + FQ 以获得最佳高延迟单线程吞吐。"
 fi
 
-echo "=== 5. 校验配置并安全启动服务（失败自动回滚） ==="
-if grep -q "REPLACE_WITH_YOUR_TOKEN" "$CONF_FILE"; then
-  echo "[INFO] 检测到模板占位配置，暂不启动服务。您可以直接输入 xnode 进入向导配置，或编辑 ${CONF_FILE} 后执行："
-  echo "  xnode restart"
-else
-  "$BIN_PATH" -check -c "$CONF_FILE"
-  if ! systemctl restart "$SERVICE_NAME"; then
-    restart_ok="false"
-  else
-    sleep 2
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-      restart_ok="true"
-    else
-      restart_ok="false"
+rollback_all() {
+  echo "[ERROR] 新版本校验或启动失败！正在打印最近日志并还原全部升级前文件（二进制/CLI/Unit/配置）..." >&2
+  journalctl -u "$SERVICE_NAME" -n 25 --no-pager || true
+  if [[ "$HAS_PREV_BIN" == "true" && -f "${BIN_PATH}.prev" ]]; then
+    mv -f "${BIN_PATH}.prev" "$BIN_PATH"
+  fi
+  if [[ "$HAS_PREV_CLI" == "true" && -f "${CLI_PATH}.prev" ]]; then
+    mv -f "${CLI_PATH}.prev" "$CLI_PATH"
+  fi
+  if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
+    mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
+    systemctl daemon-reload || true
+  fi
+  if [[ "$HAS_PREV_CONF" == "true" && -f "${CONF_FILE}.prev" ]]; then
+    mv -f "${CONF_FILE}.prev" "$CONF_FILE"
+  elif [[ "$CONF_CREATED_NEW" == "true" ]]; then
+    rm -f "$CONF_FILE"
+  fi
+  echo "[WARN] 文件恢复完成：已还原升级前的二进制/CLI/Unit/配置文件。" >&2
+
+  if [[ "$HAS_PREV_BIN" == "true" ]]; then
+    local rb_ok="false"
+    if systemctl restart "$SERVICE_NAME"; then
+      sleep "$READY_SLEEP"
+      if systemctl is-active --quiet "$SERVICE_NAME"; then
+        rb_ok="true"
+      fi
     fi
+    if [[ "$rb_ok" == "true" ]]; then
+      echo "[WARN] 节点就绪确认：上一版本服务已重新拉起并处于 active 状态（本次升级已中止）。" >&2
+    else
+      echo "[ERROR] 节点未就绪：文件已还原，但上一版本服务未能恢复运行！请立即人工排查 journalctl -u ${SERVICE_NAME}！" >&2
+    fi
+  fi
+  exit 1
+}
+
+echo "=== 5. 校验配置并安全启动服务（失败自动回滚四类文件并核验恢复状态） ==="
+post_ph_rc=0
+check_config_placeholder "$BIN_PATH" "$CONF_FILE" || post_ph_rc=$?
+if [[ "$post_ph_rc" -eq 2 ]]; then
+  rm -f "${BIN_PATH}.prev" "${CLI_PATH}.prev" "${UNIT_FILE}.prev" "${CONF_FILE}.prev"
+  echo "[INFO] 检测到生效节点包含模板占位密钥，暂不启动服务。您可以直接输入 xnode 进入向导配置，或编辑 ${CONF_FILE} 后执行："
+  echo "  xnode restart"
+elif [[ "$post_ph_rc" -ne 0 ]]; then
+  rollback_all
+else
+  if ! "$BIN_PATH" -check -c "$CONF_FILE"; then
+    rollback_all
+  fi
+  restart_ok="false"
+  if systemctl restart "$SERVICE_NAME"; then
+    ready_hits=0
+    for _ in 1 2 3 4 5; do
+      sleep "$READY_SLEEP"
+      if systemctl is-active --quiet "$SERVICE_NAME"; then
+        ready_hits=$((ready_hits + 1))
+        if (( ready_hits >= 2 )); then
+          restart_ok="true"
+          break
+        fi
+      else
+        ready_hits=0
+      fi
+    done
   fi
 
   if [[ "$restart_ok" != "true" ]]; then
-    echo "[ERROR] 新版本启动失败！正在打印最近日志并尝试自动回滚（含二进制/控制面板/Systemd单元）..." >&2
-    journalctl -u "$SERVICE_NAME" -n 25 --no-pager || true
-    if [[ "$HAS_PREV" == "true" && -f "${BIN_PATH}.prev" ]]; then
-      mv -f "${BIN_PATH}.prev" "$BIN_PATH"
-    fi
-    if [[ "$HAS_PREV_CLI" == "true" && -f "${CLI_PATH}.prev" ]]; then
-      mv -f "${CLI_PATH}.prev" "$CLI_PATH"
-    fi
-    if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
-      mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
-      systemctl daemon-reload || true
-    fi
-    if [[ "$HAS_PREV" == "true" ]]; then
-      systemctl restart "$SERVICE_NAME" || true
-      echo "[WARN] 已自动回滚至上一可用版本（二进制/CLI/Unit）" >&2
-    fi
-    exit 1
+    rollback_all
   fi
-  rm -f "${CLI_PATH}.prev" "${UNIT_FILE}.prev"
+  rm -f "${BIN_PATH}.prev" "${CLI_PATH}.prev" "${UNIT_FILE}.prev" "${CONF_FILE}.prev"
   systemctl status "$SERVICE_NAME" --no-pager -l
 fi
 

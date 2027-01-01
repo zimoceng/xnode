@@ -37,7 +37,8 @@ import (
 )
 
 var (
-	version   = "1.1.4"
+	version   = "1.1.5"
+	gitCommit = "dev"
 	buildTime = "dev"
 )
 
@@ -45,6 +46,7 @@ func main() {
 	cfgPath := flag.String("c", "config.yml", "path to YAML configuration file")
 	showVer := flag.Bool("v", false, "show version and exit")
 	checkOnly := flag.Bool("check", false, "validate config file (including DNS, audit, outbounds, certs) and exit")
+	checkPlaceholder := flag.Bool("check-placeholder", false, "exit 0 if active nodes are configured, 2 if any active panel_token is a placeholder, 1 on parse error")
 	showConfig := flag.Bool("show-config", false, "print configuration YAML with all secrets masked and exit")
 	dnsTest := flag.String("dns-test", "", "test which DNS unlock rule matches and resolves a domain")
 	certStatus := flag.Bool("cert-status", false, "inspect stored ACME/TLS certificate status for configured nodes")
@@ -52,7 +54,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Printf("xiaov2b-node %s (zero-sing multi-protocol engine, built: %s)\n", version, buildTime)
+		fmt.Printf("xiaov2b-node %s (commit: %s, zero-sing multi-protocol engine, built: %s)\n", version, gitCommit, buildTime)
 		return
 	}
 
@@ -89,6 +91,14 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
+	}
+
+	if *checkPlaceholder {
+		if hasActivePlaceholderToken(cfg) {
+			fmt.Fprintln(os.Stderr, "placeholder panel_token detected in active nodes")
+			os.Exit(2)
+		}
+		return
 	}
 
 	if *checkOnly {
@@ -160,7 +170,11 @@ func main() {
 		} else {
 			fmt.Printf("domain=%s -> default DNS (strategy=%s)\n", *dnsTest, cfg.DNS.Strategy)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		testTimeout := config.ParseDurationDefault(cfg.DNS.Timeout, 4*time.Second) * 2
+		if testTimeout < 10*time.Second {
+			testTimeout = 10 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 		defer cancel()
 		ip, rErr := dnsRouter.ResolveOne(ctx, *dnsTest)
 		if rErr != nil {
@@ -169,6 +183,11 @@ func main() {
 		}
 		fmt.Printf("resolved=%s\n", ip.String())
 		return
+	}
+
+	if err := validateNodeCertDomains(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
 	}
 
 	if strings.EqualFold(strings.TrimSpace(cfg.DNS.Strategy), "system") && len(cfg.DNS.Servers) > 0 {
@@ -306,6 +325,35 @@ func main() {
 	logger.Info("shutdown complete")
 }
 
+func hasActivePlaceholderToken(cfg *config.Config) bool {
+	if cfg == nil || len(cfg.Nodes) == 0 {
+		return true
+	}
+	for _, n := range cfg.Nodes {
+		tok := strings.TrimSpace(n.PanelToken)
+		if tok == "" || strings.Contains(strings.ToUpper(tok), "REPLACE_WITH_YOUR_TOKEN") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateNodeCertDomains(cfg *config.Config) error {
+	for i, n := range cfg.Nodes {
+		if rawDom := strings.TrimSpace(n.CertDomain); rawDom != "" {
+			// Share SplitCertDomains across -check, normal startup, and runtime ParseDomains!
+			valid, invalid := tlsutil.SplitCertDomains(rawDom)
+			if len(invalid) > 0 {
+				return fmt.Errorf("nodes[%d] (%s): invalid cert_domain %q", i, n.Name, invalid[0])
+			}
+			if len(valid) == 0 {
+				return fmt.Errorf("nodes[%d] (%s): empty cert_domain", i, n.Name)
+			}
+		}
+	}
+	return nil
+}
+
 func collectConfigWarnings(cfg *config.Config) []string {
 	var warnings []string
 	if strings.EqualFold(strings.TrimSpace(cfg.DNS.Strategy), "system") && len(cfg.DNS.Servers) > 0 {
@@ -352,16 +400,6 @@ func runDeepConfigCheck(cfg *config.Config) error {
 				return fmt.Errorf("nodes[%d] (%s): invalid cert_file/key_file: %w", i, n.Name, err)
 			}
 		}
-		if rawDom := strings.TrimSpace(n.CertDomain); rawDom != "" {
-			// Share SplitCertDomains with runtime ParseDomains so -check and runtime never disagree (M-3)!
-			valid, invalid := tlsutil.SplitCertDomains(rawDom)
-			if len(invalid) > 0 {
-				return fmt.Errorf("nodes[%d] (%s): invalid cert_domain %q", i, n.Name, invalid[0])
-			}
-			if len(valid) == 0 {
-				return fmt.Errorf("nodes[%d] (%s): empty cert_domain", i, n.Name)
-			}
-		}
 		if n.Reality != nil && strings.TrimSpace(n.Reality.PrivateKey) != "" {
 			raw := strings.TrimSpace(n.Reality.PrivateKey)
 			valid := false
@@ -380,6 +418,9 @@ func runDeepConfigCheck(cfg *config.Config) error {
 				return fmt.Errorf("nodes[%d] (%s): reality.private_key must decode to 32 bytes", i, n.Name)
 			}
 		}
+	}
+	if err := validateNodeCertDomains(cfg); err != nil {
+		return err
 	}
 	return nil
 }

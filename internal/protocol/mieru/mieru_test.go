@@ -143,20 +143,39 @@ func TestH3_UpdateConfigRecoversAfterFailedRestart(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// 1. Force UpdateConfig to fail on busyPort (leaves s.mux == nil & listenSummary == "")
+	origSummary := srv.ListenSummary()
+
+	// 1. Force UpdateConfig to fail on busyPort: MUST return error AND restore previous listener p1!
 	if err := srv.UpdateConfig(&panel.NodeConfigResp{ServerPort: panel.FlexInt(busyPort), Transport: "TCP"}); err == nil {
 		t.Fatalf("expected UpdateConfig to busy TCP port %d to fail", busyPort)
 	}
-	if srv.ListenSummary() != "" {
-		t.Fatalf("expected empty ListenSummary after failed restart, got %q", srv.ListenSummary())
+	if srv.ListenSummary() != origSummary {
+		t.Fatalf("P1-2 REGRESSION: expected failed UpdateConfig to restore previous listener %q, got %q", origSummary, srv.ListenSummary())
 	}
 
-	// 2. Subsequent valid UpdateConfig to free port p2 MUST recover and restore listener (H-3)!
+	// 2. Semantically equivalent traffic_pattern JSON (different whitespace/key order) MUST NOT rebuild Mux!
+	_, k1, err := srv.buildTrafficPattern(&panel.NodeConfigResp{
+		TrafficPattern: []byte(`{"seed": 42, "tcpFragment": {"enable": true, "maxSleepMs": 5}}`),
+	})
+	if err != nil {
+		t.Fatalf("buildTrafficPattern k1: %v", err)
+	}
+	_, k2, err := srv.buildTrafficPattern(&panel.NodeConfigResp{
+		TrafficPattern: []byte(`{"tcpFragment":{"maxSleepMs":5,"enable":true},"seed":42}`),
+	})
+	if err != nil {
+		t.Fatalf("buildTrafficPattern k2: %v", err)
+	}
+	if k1 != k2 || k1 == "" {
+		t.Fatalf("equivalent traffic_pattern JSON produced different canonical keys: %q vs %q", k1, k2)
+	}
+
+	// 3. Subsequent valid UpdateConfig to free port p2 MUST switch cleanly (H-3)!
 	if err := srv.UpdateConfig(&panel.NodeConfigResp{ServerPort: panel.FlexInt(p2), Transport: "TCP"}); err != nil {
 		t.Fatalf("H-3 REGRESSION: UpdateConfig failed to recover after prior error: %v", err)
 	}
-	if srv.ListenSummary() == "" {
-		t.Fatalf("H-3 REGRESSION: expected recovered ListenSummary after valid UpdateConfig")
+	if srv.ListenSummary() == "" || srv.ListenSummary() == origSummary {
+		t.Fatalf("H-3 REGRESSION: expected switched ListenSummary for port %d, got %q", p2, srv.ListenSummary())
 	}
 }
 

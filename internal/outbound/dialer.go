@@ -199,6 +199,32 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 			_ = targetConn.Close()
 		})
 	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	touchActivity := func() {
+		lastActivity.Store(time.Now().UnixNano())
+	}
+	nextReadDeadline := func() time.Time {
+		rem := idleTimeout - time.Since(time.Unix(0, lastActivity.Load()))
+		if rem < 50*time.Millisecond {
+			rem = 50 * time.Millisecond
+		}
+		if rem > idleTimeout {
+			rem = idleTimeout
+		}
+		return time.Now().Add(rem)
+	}
+	isTimeoutWhilePeerActive := func(err error) bool {
+		if idleTimeout <= 0 || err == nil {
+			return false
+		}
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			return false
+		}
+		return time.Since(time.Unix(0, lastActivity.Load())) < idleTimeout
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -207,30 +233,37 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 		defer wg.Done()
 
 		if d.BlockBT || d.Sniff {
-			if idleTimeout > 0 {
-				_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
-			}
-			firstChunk, rErr := audit.ReadSniffBuffer(tracked)
-			if len(firstChunk) > 0 {
-				if d.InspectFirstPayload(firstChunk) != nil {
-					abortBoth()
-					return
-				}
+			for {
 				if idleTimeout > 0 {
-					_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
+					_ = clientConn.SetReadDeadline(nextReadDeadline())
 				}
-				if _, wErr := targetConn.Write(firstChunk); wErr != nil {
-					abortBoth()
+				firstChunk, rErr := audit.ReadSniffBuffer(tracked)
+				if len(firstChunk) > 0 {
+					touchActivity()
+					if d.InspectFirstPayload(firstChunk) != nil {
+						abortBoth()
+						return
+					}
+					if idleTimeout > 0 {
+						_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
+					}
+					if _, wErr := targetConn.Write(firstChunk); wErr != nil {
+						abortBoth()
+						return
+					}
+				}
+				if rErr != nil {
+					if len(firstChunk) == 0 && isTimeoutWhilePeerActive(rErr) {
+						continue
+					}
+					if errors.Is(rErr, io.EOF) {
+						halfCloseWrite(targetConn)
+					} else {
+						abortBoth()
+					}
 					return
 				}
-			}
-			if rErr != nil {
-				if errors.Is(rErr, io.EOF) {
-					halfCloseWrite(targetConn)
-				} else {
-					abortBoth()
-				}
-				return
+				break
 			}
 		}
 
@@ -240,10 +273,11 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 
 		for {
 			if idleTimeout > 0 {
-				_ = clientConn.SetReadDeadline(time.Now().Add(idleTimeout))
+				_ = clientConn.SetReadDeadline(nextReadDeadline())
 			}
 			nr, rErr := tracked.Read(buf)
 			if nr > 0 {
+				touchActivity()
 				if idleTimeout > 0 {
 					_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
@@ -253,6 +287,9 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 				}
 			}
 			if rErr != nil {
+				if isTimeoutWhilePeerActive(rErr) {
+					continue
+				}
 				if errors.Is(rErr, io.EOF) {
 					halfCloseWrite(targetConn)
 				} else {
@@ -272,10 +309,11 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 
 		for {
 			if idleTimeout > 0 {
-				_ = targetConn.SetReadDeadline(time.Now().Add(idleTimeout))
+				_ = targetConn.SetReadDeadline(nextReadDeadline())
 			}
 			nr, rErr := targetConn.Read(buf)
 			if nr > 0 {
+				touchActivity()
 				if idleTimeout > 0 {
 					_ = clientConn.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
@@ -285,6 +323,9 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 				}
 			}
 			if rErr != nil {
+				if isTimeoutWhilePeerActive(rErr) {
+					continue
+				}
 				if errors.Is(rErr, io.EOF) {
 					halfCloseWrite(clientConn)
 				} else {

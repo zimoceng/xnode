@@ -388,9 +388,21 @@ func (m *ACMEManager) EnsureCert(ctx context.Context) error {
 
 	cert, leaf, err := m.obtainAndSave(ctx)
 	if err != nil {
-		if m.activeCert.Load() != nil {
-			m.logger.Warn("ACME renewal failed, continuing with existing valid certificate", "err", err)
-			return nil
+		if existing := m.activeCert.Load(); existing != nil {
+			var existingLeaf *x509.Certificate
+			if existing.Leaf != nil {
+				existingLeaf = existing.Leaf
+			} else if len(existing.Certificate) > 0 {
+				existingLeaf, _ = x509.ParseCertificate(existing.Certificate[0])
+			}
+			if existingLeaf != nil && time.Now().Before(existingLeaf.NotAfter) {
+				m.logger.Warn("ACME renewal failed, continuing with existing unexpired certificate",
+					"expires", existingLeaf.NotAfter.Format(time.RFC3339),
+					"err", err,
+				)
+				return nil
+			}
+			m.logger.Error("ACME renewal failed and cached certificate is expired", "err", err)
 		}
 		return err
 	}

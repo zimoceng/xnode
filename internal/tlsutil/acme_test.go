@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -480,4 +481,32 @@ func TestACME_CloudflareDNS01_Wildcard_EC384_And_AutoCleanup(t *testing.T) {
 			createdCount.Load(), deletedCount.Load())
 	}
 	t.Logf("[PASS] ACME Cloudflare DNS-01 wildcard (*.edge.example.com, ec-384) + automatic TXT cleanup verified!")
+}
+
+// #13: When ACME renewal fails, EnsureCert MUST reject an already-expired in-memory cert instead of
+// claiming a valid fallback!
+func Test13_ACMERenewalFailureRejectsExpiredInMemoryCert(t *testing.T) {
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer deadSrv.Close()
+
+	mgr, err := NewACMEManager(ACMEOptions{
+		Mode:         "http",
+		Domains:      []string{"expired.example.com"},
+		CertDir:      t.TempDir(),
+		DirectoryURL: deadSrv.URL + "/directory",
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredLeaf := &x509.Certificate{NotAfter: time.Now().Add(-1 * time.Hour)}
+	mgr.activeCert.Store(&tls.Certificate{Leaf: expiredLeaf})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := mgr.EnsureCert(ctx); err == nil {
+		t.Fatalf("#13 REGRESSION: EnsureCert returned nil while falling back to an expired certificate!")
+	}
 }

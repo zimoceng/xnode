@@ -28,6 +28,21 @@ ok()    { echo -e "${GREEN}[OK]${PLAIN} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${PLAIN} $*" >&2; }
 err()   { echo -e "${RED}[ERROR]${PLAIN} $*" >&2; }
 
+# 使用 Go 解析生效 YAML 字段判断是否存在占位密钥（忽略注释，兼容 <=v1.1.4 旧二进制回退，P1-1）
+# 返回码: 0=已配置, 2=存在生效占位符, 1=解析失败
+check_config_placeholder() {
+  local cfg="${1:-${CONF_FILE}}"
+  local err_out rc=0
+  err_out="$("${BIN_PATH}" -check-placeholder -c "${cfg}" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 2 && "${err_out}" == *"flag provided but not defined"* ]]; then
+    if grep -Ev '^[[:space:]]*#' "${cfg}" 2>/dev/null | grep -q "REPLACE_WITH_YOUR_TOKEN"; then
+      return 2
+    fi
+    return 0
+  fi
+  return "${rc}"
+}
+
 # 脚本级临时文件清理器（捕获 EXIT/INT/TERM 且信号处理显式退出，杜绝 Ctrl+C 遗留明文密钥临时文件，H-3/H-4）
 CLEANUP_PATHS=()
 register_cleanup() {
@@ -113,7 +128,9 @@ show_dashboard() {
 
   if [[ -x "${BIN_PATH}" && -f "${CONF_FILE}" ]]; then
     if check_out="$("${BIN_PATH}" -check -c "${CONF_FILE}" 2>/dev/null)"; then
-      if grep -q "REPLACE_WITH_YOUR_TOKEN" "${CONF_FILE}" 2>/dev/null; then
+      local ph_rc=0
+      check_config_placeholder "${CONF_FILE}" || ph_rc=$?
+      if [[ "${ph_rc}" -eq 2 ]]; then
         nodes_str="${YELLOW}模板未配置（请选 5 进入配置向导）${PLAIN}"
       else
         check_out="${check_out%%$'\n'*}"
@@ -176,8 +193,10 @@ cmd_check() {
     err "找不到配置文件: ${CONF_FILE}"
     return 1
   fi
-  if grep -q "REPLACE_WITH_YOUR_TOKEN" "${CONF_FILE}" 2>/dev/null; then
-    warn "配置文件仍包含模板占位符 REPLACE_WITH_YOUR_TOKEN，请先填入真实密钥"
+  local ph_rc=0
+  check_config_placeholder "${CONF_FILE}" || ph_rc=$?
+  if [[ "${ph_rc}" -eq 2 ]]; then
+    warn "配置文件存在未替换的生效占位密钥 REPLACE_WITH_YOUR_TOKEN，请先填入真实密钥"
     return 1
   fi
   local out
@@ -374,7 +393,7 @@ cmd_log() {
 cmd_report() {
   info "最近 20 条上报 / 热更新 / 冷启动缓存 / 告警记录："
   journalctl -u "${SERVICE_NAME}" -n 300 --no-pager 2>/dev/null \
-    | grep -E 'node started|report pushed|users hot-updated|cold-started|level=WARN|level=ERROR' \
+    | grep -E 'node started|report pushed|users hot-updated|cold-started|level=WARN|level=ERROR|"level":"WARN"|"level":"ERROR"' \
     | tail -n 20 || warn "暂无相关日志记录"
 }
 
@@ -484,26 +503,30 @@ detect_gomemlimit() {
   fi
 }
 
-# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（兼容 nodes: []、0 缩进 "- name:" 及 nodes: 不在文件末尾，M-9/M-14）
+# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（兼容 nodes: []、0/2/4/任意空格缩进及 nodes: 不在文件末尾，#08）
 append_node_block_safely() {
   local src_file="$1"
   local block_file="$2"
   local dst_file="$3"
   awk -v blk="$block_file" '
-    function emit_blk(indent_zero,    line) {
+    function emit_blk(prefix,    line, stripped) {
       while ((getline line < blk) > 0) {
-        if (indent_zero && substr(line, 1, 2) == "  ") {
-          print substr(line, 3)
-        } else {
-          print line
+        if (line == "") {
+          print ""
+          continue
         }
+        stripped = line
+        if (substr(stripped, 1, 2) == "  ") {
+          stripped = substr(stripped, 3)
+        }
+        print prefix stripped
       }
       close(blk)
     }
-    BEGIN { in_nodes = 0; inserted = 0; zero_indent = 0 }
+    BEGIN { in_nodes = 0; inserted = 0; item_indent = "  "; saw_item = 0 }
     /^nodes:[[:space:]]*\[\][[:space:]]*(#.*)?$/ {
       print "nodes:"
-      emit_blk(0)
+      emit_blk("  ")
       inserted = 1
       next
     }
@@ -512,24 +535,26 @@ append_node_block_safely() {
       print
       next
     }
-    in_nodes && /^-[[:space:]]/ {
-      zero_indent = 1
+    in_nodes && !saw_item && /^[[:space:]]*-[[:space:]]/ {
+      match($0, /^[[:space:]]*/)
+      item_indent = substr($0, 1, RLENGTH)
+      saw_item = 1
     }
     in_nodes && /^[^[:space:]#-]/ {
-      emit_blk(zero_indent)
+      emit_blk(item_indent)
       inserted = 1
       in_nodes = 0
     }
     { print }
     END {
       if (in_nodes && !inserted) {
-        emit_blk(zero_indent)
+        emit_blk(item_indent)
         inserted = 1
       }
       if (!inserted) {
         print ""
         print "nodes:"
-        emit_blk(0)
+        emit_blk("  ")
       }
     }
   ' "$src_file" > "$dst_file"
@@ -541,7 +566,13 @@ cmd_wizard() {
   mkdir -p "${CONF_DIR}"
 
   local mode="init"
-  if [[ -f "${CONF_FILE}" ]] && ! grep -q "REPLACE_WITH_YOUR_TOKEN" "${CONF_FILE}" 2>/dev/null; then
+  local has_configured="false"
+  if [[ -f "${CONF_FILE}" ]]; then
+    if check_config_placeholder "${CONF_FILE}"; then
+      has_configured="true"
+    fi
+  fi
+  if [[ "${has_configured}" == "true" ]]; then
     echo ""
     echo -e "${BOLD}请选择向导模式：${PLAIN}"
     echo -e "  ${GREEN}1.${PLAIN} 在现有配置下追加新的面板/节点块（保留已有节点）"

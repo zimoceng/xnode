@@ -467,3 +467,94 @@ func TestM1_SystemStrategyStillQueriesUnlockRuleServer(t *testing.T) {
 		t.Fatalf("M-8 REGRESSION: default strategy=system queried dns.servers (%d calls)", defaultSrvCalls.Load())
 	}
 }
+
+// Verify ResolveAllDualStack deduplicates concurrent misses via singleflight (without leader-cancel
+// poisoning) and queries A + AAAA concurrently while preserving [A, AAAA] order.
+func TestDualStackSingleflightAndParallelAAAA(t *testing.T) {
+	var aCalls, aaaaCalls atomic.Int32
+	srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := srv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			go func(raw []byte, peer *net.UDPAddr) {
+				var req dnsmessage.Message
+				if err := req.Unpack(raw); err != nil || len(req.Questions) == 0 {
+					return
+				}
+				q := req.Questions[0]
+				time.Sleep(60 * time.Millisecond)
+				resp := dnsmessage.Message{
+					Header: dnsmessage.Header{
+						ID: req.Header.ID, Response: true, RecursionDesired: true, RecursionAvailable: true,
+						RCode: dnsmessage.RCodeSuccess,
+					},
+					Questions: []dnsmessage.Question{q},
+				}
+				switch q.Type {
+				case dnsmessage.TypeA:
+					aCalls.Add(1)
+					resp.Answers = []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+						Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 88}},
+					}}
+				case dnsmessage.TypeAAAA:
+					aaaaCalls.Add(1)
+					resp.Answers = []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+						Body:   &dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88}},
+					}}
+				}
+				if wire, err := resp.Pack(); err == nil {
+					_, _ = srv.WriteToUDP(wire, peer)
+				}
+			}(pkt, addr)
+		}
+	}()
+
+	router, err := NewRouter(config.DNSConfig{
+		Strategy: "prefer_ipv4",
+		Servers:  []string{srv.LocalAddr().String()},
+		Timeout:  "2s",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaderCtx, leaderCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer leaderCancel()
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		_, _ = router.ResolveAllDualStack(leaderCtx, "sf-dual.example.com")
+	}()
+	results := make([][]net.IP, 3)
+	errs := make([]error, 3)
+	for i := 0; i < 3; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			time.Sleep(5 * time.Millisecond)
+			results[idx], errs[idx] = router.ResolveAllDualStack(context.Background(), "sf-dual.example.com")
+		}(i)
+	}
+	wg.Wait()
+
+	if aCalls.Load() != 1 || aaaaCalls.Load() != 1 {
+		t.Fatalf("expected singleflight to send 1 A + 1 AAAA query, got A=%d AAAA=%d", aCalls.Load(), aaaaCalls.Load())
+	}
+	for i := 0; i < 3; i++ {
+		if errs[i] != nil || len(results[i]) != 2 || results[i][0].String() != "198.51.100.88" || results[i][1].String() != "2001:db8::88" {
+			t.Fatalf("follower %d unexpected result: ips=%v err=%v", i, results[i], errs[i])
+		}
+	}
+}

@@ -24,9 +24,11 @@ var (
 // Snapshot persists the last known-good panel config & users on disk
 // so the node can cold-start and serve traffic while the panel is temporarily unreachable.
 type Snapshot struct {
-	SavedAt time.Time       `json:"saved_at"`
-	Config  *NodeConfigResp `json:"config"`
-	Users   []User          `json:"users"`
+	SavedAt           time.Time       `json:"saved_at"`
+	ConfigConfirmedAt time.Time       `json:"config_confirmed_at,omitempty"`
+	UsersConfirmedAt  time.Time       `json:"users_confirmed_at,omitempty"`
+	Config            *NodeConfigResp `json:"config"`
+	Users             []User          `json:"users"`
 }
 
 type signedEnvelope struct {
@@ -86,16 +88,33 @@ func verifyWith(key, payload []byte, gotMAC string) bool {
 
 // Save atomically persists an HMAC-authenticated snapshot with fsync + dir sync and 0600 permissions (P1-13).
 func (s *SnapshotStore) Save(cfg *NodeConfigResp, users []User) error {
+	now := time.Now().UTC()
+	return s.SaveWithFreshness(cfg, users, now, now)
+}
+
+// SaveWithFreshness atomically persists an HMAC-authenticated snapshot tracking independent
+// confirmation timestamps for config and users so HTTP 304 renewals keep valid snapshots fresh
+// while updates to one side never silently extend an expired other side (#06).
+func (s *SnapshotStore) SaveWithFreshness(cfg *NodeConfigResp, users []User, cfgConfirmedAt, usersConfirmedAt time.Time) error {
 	if s == nil || s.path == "" || cfg == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UTC()
+	if cfgConfirmedAt.IsZero() {
+		cfgConfirmedAt = now
+	}
+	if usersConfirmedAt.IsZero() {
+		usersConfirmedAt = now
+	}
 	snap := Snapshot{
-		SavedAt: time.Now().UTC(),
-		Config:  cfg,
-		Users:   users,
+		SavedAt:           now,
+		ConfigConfirmedAt: cfgConfirmedAt.UTC(),
+		UsersConfirmedAt:  usersConfirmedAt.UTC(),
+		Config:            cfg,
+		Users:             users,
 	}
 	payload, err := json.Marshal(&snap)
 	if err != nil {
@@ -112,7 +131,8 @@ func (s *SnapshotStore) Save(cfg *NodeConfigResp, users []User) error {
 	return atomicWriteFsync(s.path, raw, 0o600)
 }
 
-// Load reads and verifies the last persisted snapshot (enforcing HMAC and maxAge expiration, P1-13, M-3).
+// Load reads and verifies the last persisted snapshot (enforcing HMAC and independent maxAge
+// expiration for config and users, P1-13, M-3, #06).
 func (s *SnapshotStore) Load() (*Snapshot, error) {
 	if s == nil || s.path == "" {
 		return nil, os.ErrNotExist
@@ -137,14 +157,27 @@ func (s *SnapshotStore) Load() (*Snapshot, error) {
 		if snap.Config == nil {
 			return nil, fmt.Errorf("snapshot %s missing config", s.path)
 		}
+		cfgAt := snap.ConfigConfirmedAt
+		if cfgAt.IsZero() {
+			cfgAt = snap.SavedAt
+		}
+		usersAt := snap.UsersConfirmedAt
+		if usersAt.IsZero() {
+			usersAt = snap.SavedAt
+		}
 		if s.maxAge > 0 {
-			if snap.SavedAt.IsZero() {
-				return nil, fmt.Errorf("%w (missing saved_at timestamp)", ErrSnapshotExpired)
+			if cfgAt.IsZero() || usersAt.IsZero() {
+				return nil, fmt.Errorf("%w (missing confirmation timestamp)", ErrSnapshotExpired)
 			}
-			if time.Since(snap.SavedAt) > s.maxAge {
-				return nil, fmt.Errorf("%w (age=%s max=%s)", ErrSnapshotExpired, time.Since(snap.SavedAt).Round(time.Second), s.maxAge)
+			if age := time.Since(cfgAt); age > s.maxAge {
+				return nil, fmt.Errorf("%w (config age=%s max=%s)", ErrSnapshotExpired, age.Round(time.Second), s.maxAge)
+			}
+			if age := time.Since(usersAt); age > s.maxAge {
+				return nil, fmt.Errorf("%w (users age=%s max=%s)", ErrSnapshotExpired, age.Round(time.Second), s.maxAge)
 			}
 		}
+		snap.ConfigConfirmedAt = cfgAt
+		snap.UsersConfirmedAt = usersAt
 		return &snap, nil
 	}
 

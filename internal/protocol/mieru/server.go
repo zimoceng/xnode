@@ -57,6 +57,7 @@ type Server struct {
 	parentCtx          context.Context
 	mux                *mproto.Mux
 	lastUsers          []panel.User
+	lastCommittedCfg   *panel.NodeConfigResp
 	listenSummary      string
 	lastTrafficPattern string
 	cancel             context.CancelFunc
@@ -122,6 +123,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	s.cancel = cancel
 	s.mux = mux
 	s.lastUsers = append([]panel.User(nil), users...)
+	s.lastCommittedCfg = s.deps.PanelConfig
 	s.listenSummary = formatBindings(listenIP, bindings)
 	s.lastTrafficPattern = tpKey
 	s.mu.Unlock()
@@ -161,6 +163,7 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	oldMux := s.mux
 	oldSummary := s.listenSummary
 	oldPattern := s.lastTrafficPattern
+	oldCommittedCfg := s.lastCommittedCfg
 	oldCancel := s.cancel
 	parentCtx := s.parentCtx
 	usersCopy := append([]panel.User(nil), s.lastUsers...)
@@ -222,6 +225,11 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	if err := newMux.Start(); err != nil {
 		_ = newMux.Close()
 		cancel()
+		// Best-effort restore of previous committed listener A so the node does not stay dark
+		// when candidate B fails to bind, while still returning B's error to trigger ETag retry (P1-2)!
+		if oldCommittedCfg != nil {
+			s.restorePreviousMux(parentCtx, oldCommittedCfg, oldSummary, oldPattern)
+		}
 		return fmt.Errorf("restart mieru mux on config update: %w", err)
 	}
 
@@ -229,6 +237,7 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	s.mu.Lock()
 	s.mux = newMux
 	s.cancel = cancel
+	s.lastCommittedCfg = nodeCfg
 	s.listenSummary = newSummary
 	s.lastTrafficPattern = newPattern
 	latestUsers := append([]panel.User(nil), s.lastUsers...)
@@ -242,6 +251,60 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	s.wg.Add(1)
 	go s.acceptLoop(ctx, newMux)
 	return nil
+}
+
+func (s *Server) restorePreviousMux(parentCtx context.Context, prevCfg *panel.NodeConfigResp, prevSummary, prevPattern string) {
+	listenIP := prevCfg.ListenIP
+	if s.deps.NodeConfig.ListenIP != "" {
+		listenIP = s.deps.NodeConfig.ListenIP
+	}
+	if listenIP == "0.0.0.0" {
+		listenIP = ""
+	}
+	bindings, err := s.buildPortBindings(prevCfg)
+	if err != nil {
+		return
+	}
+	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIP, bindings, s.deps.NodeConfig.MTU)
+	if err != nil {
+		return
+	}
+	tpCfg, _, err := s.buildTrafficPattern(prevCfg)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	latestUsers := append([]panel.User(nil), s.lastUsers...)
+	s.mu.Unlock()
+
+	mieruUsers := convertMieruUsers(latestUsers)
+	if len(mieruUsers) == 0 {
+		mieruUsers = placeholderUserMap()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	restored := mproto.NewMux(false)
+	restored.SetTrafficPattern(tpCfg).
+		SetServerUsers(mieruUsers).
+		SetServerUserHintIsMandatory(s.deps.NodeConfig.UserHintMandatory).
+		SetServerTCPIdleTimeout(s.deps.TCPIdleTimeout).
+		SetEndpoints(endpoints)
+	if err := restored.Start(); err != nil {
+		_ = restored.Close()
+		cancel()
+		return
+	}
+	s.mu.Lock()
+	s.mux = restored
+	s.cancel = cancel
+	s.listenSummary = prevSummary
+	s.lastTrafficPattern = prevPattern
+	s.mu.Unlock()
+	s.wg.Add(1)
+	go s.acceptLoop(ctx, restored)
 }
 
 func (s *Server) ListenSummary() string {
@@ -575,8 +638,10 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 			if len(header)+nr > 65535 {
 				continue
 			}
+			// Apply download rate pacing BEFORE writing to tunnel, and account bytes ONLY AFTER
+			// tunnel.Write succeeds so UDP downlink accounting matches TCP (TrackedConn.Write)!
 			if nr > 0 {
-				if err := handle.RecordDownload(ctx, nr); err != nil {
+				if err := handle.WaitDownload(ctx, nr); err != nil {
 					return
 				}
 			}
@@ -584,6 +649,9 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 			copy(buf[start:constant.Socks5MaxUDPHeaderLen], header)
 			if _, err := tunnel.Write(buf[start : constant.Socks5MaxUDPHeaderLen+nr]); err != nil {
 				return
+			}
+			if nr > 0 {
+				handle.AddDownloadOnly(int64(nr))
 			}
 		}
 	}()
@@ -665,14 +733,28 @@ func (s *Server) buildTrafficPattern(nodeCfg *panel.NodeConfigResp) (*trafficpat
 			return nil, "", err
 		}
 		cfg, err := trafficpattern.NewConfig(&pbTP)
-		return cfg, rawStr, err
+		if err != nil {
+			return nil, "", err
+		}
+		canon, mErr := (proto.MarshalOptions{Deterministic: true}).Marshal(&pbTP)
+		if mErr != nil {
+			return cfg, rawStr, nil
+		}
+		return cfg, hex.EncodeToString(canon), nil
 	}
 	decoded, err := trafficpattern.Decode(rawStr)
 	if err != nil {
 		return nil, "", err
 	}
 	cfg, err := trafficpattern.NewConfig(decoded)
-	return cfg, rawStr, err
+	if err != nil {
+		return nil, "", err
+	}
+	canon, mErr := (proto.MarshalOptions{Deterministic: true}).Marshal(decoded)
+	if mErr != nil {
+		return cfg, rawStr, nil
+	}
+	return cfg, hex.EncodeToString(canon), nil
 }
 
 func convertMieruUsers(users []panel.User) map[string]*appctlpb.User {

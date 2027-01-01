@@ -218,6 +218,14 @@ func (m *Manager) SyncUsers(specs []UserSpec) (added, removed, updated int) {
 			removed++
 			continue
 		}
+		if existing.id != sp.ID {
+			// Panel migration reassigned numeric user ID for the same UUID:
+			// evict and salvage traffic under the old ID, then recreate state under the new ID!
+			toEvict = append(toEvict, existing)
+			m.users[uuid] = newUserState(sp)
+			updated++
+			continue
+		}
 		if existing.speedMbps.Load() != sp.SpeedLimitMbps || int(existing.deviceLimit.Load()) != sp.DeviceLimit {
 			existing.applyLimits(sp.SpeedLimitMbps, sp.DeviceLimit)
 			updated++
@@ -569,7 +577,16 @@ func (h *UserHandle) AddUploadOnly(n int64) {
 	}
 }
 
-// AddDownloadOnly records download bytes without token-bucket wait (for splice fast path).
+// WaitDownload enforces download speed_limit pacing WITHOUT accounting bytes yet,
+// so protocols like Mieru UDP can call WaitDownload -> Write -> AddDownloadOnly matching TCP accounting.
+func (h *UserHandle) WaitDownload(ctx context.Context, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	return h.state.waitLimit(ctx, h.state.downLim.Load(), n)
+}
+
+// AddDownloadOnly records download bytes without token-bucket wait (for splice / post-write accounting).
 func (h *UserHandle) AddDownloadOnly(n int64) {
 	if n > 0 {
 		h.state.download.Add(n)

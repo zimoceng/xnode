@@ -55,17 +55,20 @@ type Node struct {
 	ipFilter    *audit.IPFilter
 	dialer      *outbound.Dialer
 
-	mu           sync.Mutex
-	reportMu     sync.Mutex
-	srv          protocol.Server
-	lastCfg      *panel.NodeConfigResp
-	lastUsers    []panel.User
-	pullInterval time.Duration
-	pushInterval time.Duration
-	pendingPush  map[int][2]int64
-	stopOnce     sync.Once
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	mu                sync.Mutex
+	reportMu          sync.Mutex
+	srv               protocol.Server
+	lastCfg           *panel.NodeConfigResp
+	lastUsers         []panel.User
+	configConfirmedAt time.Time
+	usersConfirmedAt  time.Time
+	lastSnapWriteAt   time.Time
+	pullInterval      time.Duration
+	pushInterval      time.Duration
+	pendingPush       map[int][2]int64
+	stopOnce          sync.Once
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
 }
 
 // New constructs an isolated Node instance for one node_id.
@@ -181,17 +184,13 @@ func (n *Node) Start(parentCtx context.Context) error {
 		n.logger.Warn("load pending traffic delta failed", "err", pErr)
 	}
 
-	nodeCfg, users, fromCache, err := n.loadInitialState(ctx)
+	nodeCfg, users, fromCache, cfgConfirmedAt, usersConfirmedAt, err := n.loadInitialState(ctx)
 	if err != nil {
 		cancel()
 		return err
 	}
 	if fromCache {
 		n.logger.Warn("panel unreachable on startup; cold-started from local snapshot cache", "users", len(users))
-	} else {
-		if sErr := n.cache.Save(nodeCfg, users); sErr != nil {
-			n.logger.Warn("save startup snapshot cache failed", "err", sErr)
-		}
 	}
 
 	n.resolveIntervals(nodeCfg)
@@ -221,11 +220,24 @@ func (n *Node) Start(parentCtx context.Context) error {
 		return fmt.Errorf("start protocol %s: %w", n.cfg.NodeType, err)
 	}
 
+	now := time.Now().UTC()
 	n.mu.Lock()
 	n.srv = srv
 	n.lastCfg = nodeCfg
 	n.lastUsers = append([]panel.User(nil), users...)
+	n.configConfirmedAt = cfgConfirmedAt
+	n.usersConfirmedAt = usersConfirmedAt
+	if !fromCache {
+		n.lastSnapWriteAt = now
+	}
 	n.mu.Unlock()
+
+	// Persist startup snapshot ONLY AFTER protocol server has started successfully (P1-2)!
+	if !fromCache {
+		if sErr := n.cache.SaveWithFreshness(nodeCfg, users, cfgConfirmedAt, usersConfirmedAt); sErr != nil {
+			n.logger.Warn("save startup snapshot cache failed", "err", sErr)
+		}
+	}
 
 	n.logger.Info("node started",
 		"listen", srv.ListenSummary(),
@@ -281,10 +293,14 @@ func (n *Node) Stop() {
 // evicted users and terminates QUIC sessions), then updates protocol server user maps.
 func (n *Node) ApplyUsersHot(users []panel.User) (added, removed, updated int, elapsed time.Duration) {
 	start := time.Now()
+	now := time.Now().UTC()
 	n.mu.Lock()
 	srv := n.srv
 	n.lastUsers = append([]panel.User(nil), users...)
+	n.usersConfirmedAt = now
 	lastCfg := n.lastCfg
+	cfgAt := n.configConfirmedAt
+	usersAt := n.usersConfirmedAt
 	n.mu.Unlock()
 
 	added, removed, updated = n.limiter.SyncUsers(toUserSpecs(users))
@@ -293,11 +309,56 @@ func (n *Node) ApplyUsersHot(users []panel.User) (added, removed, updated int, e
 	}
 
 	if lastCfg != nil {
-		if err := n.cache.Save(lastCfg, users); err != nil {
+		if err := n.cache.SaveWithFreshness(lastCfg, users, cfgAt, usersAt); err != nil {
 			n.logger.Warn("save user snapshot cache failed", "err", err)
+		} else {
+			n.mu.Lock()
+			n.lastSnapWriteAt = now
+			n.mu.Unlock()
 		}
 	}
 	return added, removed, updated, time.Since(start)
+}
+
+func (n *Node) cacheRefreshInterval() time.Duration {
+	maxAge := n.shared.CacheMaxAge
+	if maxAge <= 0 {
+		return time.Hour
+	}
+	d := maxAge / 4
+	if d > time.Hour {
+		d = time.Hour
+	}
+	if d < 10*time.Millisecond {
+		d = 10 * time.Millisecond
+	}
+	return d
+}
+
+// maybePersistRefreshedSnapshot persists renewed 304 confirmation timestamps at a throttled cadence
+// so long-running nodes receiving HTTP 304 for >24h never falsely fail offline cold-start (#06).
+func (n *Node) maybePersistRefreshedSnapshot() {
+	now := time.Now().UTC()
+	interval := n.cacheRefreshInterval()
+
+	n.mu.Lock()
+	if n.lastCfg == nil || (!n.lastSnapWriteAt.IsZero() && now.Sub(n.lastSnapWriteAt) < interval) {
+		n.mu.Unlock()
+		return
+	}
+	cfg := n.lastCfg
+	usersCopy := append([]panel.User(nil), n.lastUsers...)
+	cfgAt := n.configConfirmedAt
+	usersAt := n.usersConfirmedAt
+	n.mu.Unlock()
+
+	if err := n.cache.SaveWithFreshness(cfg, usersCopy, cfgAt, usersAt); err != nil {
+		n.logger.Warn("refresh snapshot confirmation timestamp failed", "err", err)
+		return
+	}
+	n.mu.Lock()
+	n.lastSnapWriteAt = now
+	n.mu.Unlock()
 }
 
 func buildProtocolServer(nodeType string, deps protocol.Deps) (protocol.Server, error) {
@@ -447,7 +508,7 @@ func looksLikeBareRegex(s string) bool {
 // snapshot exists and panel fails, cold-starts immediately from cache so outages never block boot!
 // Caches fetchedCfg across retries so a subsequent FetchUsers retry NEVER deadlocks on HTTP 304,
 // and resets Config ETag when falling back to cache so subsequent syncOnce is never stuck on 304 (M-1).
-func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []panel.User, bool, error) {
+func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []panel.User, bool, time.Time, time.Time, error) {
 	cachedSnap, cacheErr := n.cache.Load()
 	if cacheErr != nil && !errors.Is(cacheErr, os.ErrNotExist) {
 		n.logger.Warn("local snapshot cache unusable (will require live panel boot)", "err", cacheErr)
@@ -460,6 +521,7 @@ func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []p
 	}
 
 	var fetchedCfg *panel.NodeConfigResp
+	var cfgFetchedAt time.Time
 	backoff := 500 * time.Millisecond
 	for attempt := 1; ; attempt++ {
 		var cErr error
@@ -468,28 +530,29 @@ func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []p
 			cfg, cErr = n.panelClient.FetchConfig(ctx)
 			if cErr == nil && cfg != nil {
 				fetchedCfg = cfg
+				cfgFetchedAt = time.Now().UTC()
 			}
 		}
 		if cErr == nil && fetchedCfg != nil {
 			users, uErr := n.panelClient.FetchUsers(ctx)
 			if uErr == nil {
-				return fetchedCfg, users, false, nil
+				return fetchedCfg, users, false, cfgFetchedAt, time.Now().UTC(), nil
 			}
 			cErr = uErr
 		}
 		if ctx.Err() != nil {
-			return nil, nil, false, ctx.Err()
+			return nil, nil, false, time.Time{}, time.Time{}, ctx.Err()
 		}
 		if hasCache && attempt >= maxFastAttempts {
 			// Clear ETag remembered during a partial FetchConfig success so syncOnce pulls live config!
 			n.panelClient.ResetConfigETag()
-			return cachedSnap.Config, cachedSnap.Users, true, nil
+			return cachedSnap.Config, cachedSnap.Users, true, cachedSnap.ConfigConfirmedAt, cachedSnap.UsersConfirmedAt, nil
 		}
 		n.logger.Warn("initial panel fetch failed, retrying", "attempt", attempt, "err", cErr)
 		jitter := time.Duration(rand.Int64N(int64(backoff / 4)))
 		select {
 		case <-ctx.Done():
-			return nil, nil, false, ctx.Err()
+			return nil, nil, false, time.Time{}, time.Time{}, ctx.Err()
 		case <-time.After(backoff + jitter):
 		}
 		if backoff < 10*time.Second {
@@ -518,7 +581,12 @@ func (n *Node) syncLoop(ctx context.Context) {
 
 func (n *Node) syncOnce(ctx context.Context) {
 	if users, err := n.panelClient.FetchUsers(ctx); err != nil {
-		if !errors.Is(err, panel.ErrNotModified) && ctx.Err() == nil {
+		if errors.Is(err, panel.ErrNotModified) {
+			n.mu.Lock()
+			n.usersConfirmedAt = time.Now().UTC()
+			n.mu.Unlock()
+			n.maybePersistRefreshedSnapshot()
+		} else if ctx.Err() == nil {
 			n.logger.Warn("poll users failed (retaining active snapshot)", "err", err)
 		}
 	} else {
@@ -545,25 +613,43 @@ func (n *Node) syncOnce(ctx context.Context) {
 	}
 
 	if nodeCfg, err := n.panelClient.FetchConfig(ctx); err != nil {
-		if !errors.Is(err, panel.ErrNotModified) && ctx.Err() == nil {
+		if errors.Is(err, panel.ErrNotModified) {
+			n.mu.Lock()
+			n.configConfirmedAt = time.Now().UTC()
+			n.mu.Unlock()
+			n.maybePersistRefreshedSnapshot()
+		} else if ctx.Err() == nil {
 			n.logger.Warn("poll node config failed", "err", err)
 		}
 	} else if nodeCfg != nil {
 		n.mu.Lock()
-		n.lastCfg = nodeCfg
 		srv := n.srv
-		usersCopy := append([]panel.User(nil), n.lastUsers...)
 		n.mu.Unlock()
+		// Apply candidate config BEFORE mutating committed lastCfg, routes, or disk snapshot (P1-2)!
 		if srv != nil {
 			if uErr := srv.UpdateConfig(nodeCfg); uErr != nil {
 				// Reset config ETag so the next syncOnce fetches and retries instead of locking on HTTP 304 (M-1)!
 				n.panelClient.ResetConfigETag()
-				n.logger.Error("hot-update node config failed (will retry on next poll)", "err", uErr)
+				n.logger.Error("hot-update node config failed; retaining previous committed config and snapshot (will retry on next poll)", "err", uErr)
+				return
 			}
 		}
+		now := time.Now().UTC()
+		n.mu.Lock()
+		n.lastCfg = nodeCfg
+		n.configConfirmedAt = now
+		usersCopy := append([]panel.User(nil), n.lastUsers...)
+		cfgAt := n.configConfirmedAt
+		usersAt := n.usersConfirmedAt
+		n.mu.Unlock()
+
 		n.applyPanelRoutes(nodeCfg.Routes)
-		if sErr := n.cache.Save(nodeCfg, usersCopy); sErr != nil {
+		if sErr := n.cache.SaveWithFreshness(nodeCfg, usersCopy, cfgAt, usersAt); sErr != nil {
 			n.logger.Warn("save config snapshot cache failed", "err", sErr)
+		} else {
+			n.mu.Lock()
+			n.lastSnapWriteAt = now
+			n.mu.Unlock()
 		}
 	}
 }
@@ -612,10 +698,21 @@ func (n *Node) flushReport(ctx context.Context) {
 		return
 	}
 
+	// Write-ahead persist drained traffic BEFORE sending HTTP /push so a crash or SIGKILL
+	// mid-request never drops the drained delta (P1-3).
+	if len(merged) > 0 {
+		n.mu.Lock()
+		n.pendingPush = merged
+		n.mu.Unlock()
+		if sErr := n.cache.SavePendingTraffic(merged); sErr != nil {
+			n.logger.Warn("persist WAL pending traffic delta before push failed", "err", sErr)
+		}
+	}
+
 	outcome := n.panelClient.ReportDetailed(ctx, merged, alive)
 	if !outcome.TrafficCommitted && len(merged) > 0 {
 		if ctx.Err() == nil {
-			n.logger.Warn("push traffic failed (retaining delta on disk for retry)",
+			n.logger.Warn("push traffic failed (retaining WAL delta on disk for retry)",
 				"err", outcome.Err,
 				"users_with_traffic", len(merged))
 		}
@@ -625,8 +722,8 @@ func (n *Node) flushReport(ctx context.Context) {
 		if sErr := n.cache.SavePendingTraffic(merged); sErr != nil {
 			n.logger.Warn("persist pending traffic delta failed", "err", sErr)
 		}
-		// Only confirm alive self-counts if /alive actually succeeded despite /push failure.
-		if outcome.AliveErr == nil && outcome.Err == nil {
+		// Only confirm alive self-counts if /alive actually succeeded or is unsupported (404) despite /push failure.
+		if (outcome.AliveErr == nil || outcome.AliveUnsupported) && outcome.Err == nil {
 			n.limiter.ConfirmAliveReported(selfCounts)
 		}
 		return
@@ -642,8 +739,12 @@ func (n *Node) flushReport(ctx context.Context) {
 		}
 	}
 
-	// Commit local IP self-counts ONLY when /alive succeeded so a failed /alive never causes false self-lock (M-8).
-	if outcome.AliveErr == nil && outcome.Err == nil {
+	// Commit local IP self-counts when /alive succeeded or panel returned 404 (unsupported);
+	// never confirm on transient /alive failure so a failed /alive never causes false self-lock (M-8, #02).
+	if outcome.AliveUnsupported {
+		n.logger.Debug("panel /alive endpoint unsupported (HTTP 404); local alive delta acknowledged")
+		n.limiter.ConfirmAliveReported(selfCounts)
+	} else if outcome.AliveErr == nil && outcome.Err == nil {
 		n.limiter.ConfirmAliveReported(selfCounts)
 	}
 

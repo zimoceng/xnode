@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Automated verification harness for scripts/install.sh and scripts/xnode.sh.
+# Exercises ALL 7 install/rollback scenarios from the v1.1.4 review, plus token env precedence,
+# flock concurrency lock, 0/2/4-space YAML appending, comment-placeholder handling, and JSON logs.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REAL_BIN="${1:-}"
+if [[ -z "$REAL_BIN" || ! -x "$REAL_BIN" ]]; then
+  echo "Usage: bash scripts/test_scripts.sh /path/to/compiled/xiaov2b-node" >&2
+  exit 1
+fi
+REAL_BIN="$(cd "$(dirname "$REAL_BIN")" && pwd)/$(basename "$REAL_BIN")"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+
+pass() { echo "[PASS] $*"; }
+fail() { echo "[FAIL] $*" >&2; exit 1; }
+
+assert_eq() {
+  local got="$1" want="$2" msg="$3"
+  if [[ "$got" != "$want" ]]; then
+    fail "${msg}: got='${got}' want='${want}'"
+  fi
+}
+
+assert_file_contains() {
+  local file="$1" needle="$2" msg="$3"
+  if ! grep -Fq -- "$needle" "$file"; then
+    fail "${msg}: file '${file}' missing '${needle}'"
+  fi
+}
+
+assert_file_not_contains() {
+  local file="$1" needle="$2" msg="$3"
+  if grep -Fq -- "$needle" "$file"; then
+    fail "${msg}: file '${file}' unexpectedly contains '${needle}'"
+  fi
+}
+
+# Build a clean sandbox with mock curl/systemctl/journalctl/timedatectl/sysctl and
+# TWO real executable wrappers around the real Go binary (distinct bytes = distinct SHA-256!)
+# so we can tell with 100% certainty whether disk holds OLD vs NEW binary while running real -check!
+make_tagged_bin() {
+  local dst="$1" tag="$2"
+  cat > "$dst" <<EOF
+#!/usr/bin/env bash
+# XNODE_BIN_TAG=${tag}
+exec "${REAL_BIN}" "\$@"
+EOF
+  chmod 0755 "$dst"
+}
+
+make_tagged_cli() {
+  local dst="$1" tag="$2"
+  cat > "$dst" <<EOF
+#!/usr/bin/env bash
+# XNODE_CLI_TAG=${tag}
+echo "cli-${tag}"
+EOF
+  chmod 0755 "$dst"
+}
+
+bin_tag() {
+  awk -F= '/^# XNODE_BIN_TAG=/ {print $2; exit}' "$1"
+}
+
+cli_tag() {
+  awk -F= '/^# XNODE_CLI_TAG=/ {print $2; exit}' "$1"
+}
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64)  GOARCH="amd64" ;;
+  aarch64|arm64) GOARCH="arm64" ;;
+  *) fail "Unsupported arch: $ARCH" ;;
+esac
+ASSET_NAME="xiaov2b-node-linux-${GOARCH}"
+
+# Prepare mock release assets directory
+REL_DIR="${WORK}/release"
+mkdir -p "$REL_DIR"
+make_tagged_bin "${REL_DIR}/${ASSET_NAME}" "NEW"
+make_tagged_cli "${REL_DIR}/xnode.sh" "NEW"
+(
+  cd "$REL_DIR"
+  sha256sum "$ASSET_NAME" xnode.sh > sha256sums.txt
+)
+
+# Common valid / invalid / commented / placeholder YAML fixtures
+VALID_CONF="${WORK}/valid.yml"
+cat > "$VALID_CONF" <<'EOF'
+# CONF_TAG=ORIG
+dns:
+  strategy: prefer_ipv4
+nodes:
+  - name: orig-node
+    panel_url: "https://panel.example.com"
+    panel_token: "live-orig-token-001"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+EOF
+
+NEW_VALID_CONF="${WORK}/new_valid.yml"
+cat > "$NEW_VALID_CONF" <<'EOF'
+# CONF_TAG=NEW
+dns:
+  strategy: prefer_ipv4
+nodes:
+  - name: new-node
+    panel_url: "https://panel.example.com"
+    panel_token: "live-new-token-002"
+    node_id: 2
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+EOF
+
+INVALID_CONF="${WORK}/invalid.yml"
+cat > "$INVALID_CONF" <<'EOF'
+# CONF_TAG=INVALID
+dns:
+  strategy: prefer_ipv4
+  unlock_rules:
+    - name: bad-rule
+      dns: "10.0.0.53:53"
+      strategy: system
+      domain_suffix: ["netflix.com"]
+nodes:
+  - name: bad-node
+    panel_url: "https://panel.example.com"
+    panel_token: "live-token-003"
+    node_id: 3
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+EOF
+
+COMMENTED_PH_CONF="${WORK}/commented_ph.yml"
+cat > "$COMMENTED_PH_CONF" <<'EOF'
+# CONF_TAG=COMMENTED_PH
+nodes:
+  - name: prod-vless
+    panel_url: "https://panel.example.com"
+    panel_token: "real-prod-secret-token"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+  # - name: commented-example
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: 2
+  #   node_type: anytls
+EOF
+
+ACTIVE_PH_CONF="${WORK}/active_ph.yml"
+cat > "$ACTIVE_PH_CONF" <<'EOF'
+# CONF_TAG=ACTIVE_PH
+nodes:
+  - name: unconfigured-node
+    panel_url: "https://panel.example.com"
+    panel_token: "REPLACE_WITH_YOUR_TOKEN"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+EOF
+
+setup_sandbox() {
+  local name="$1"
+  local sbox="${WORK}/sbox_${name}"
+  local mockbin="${sbox}/mockbin"
+  rm -rf "$sbox"
+  mkdir -p "$mockbin" \
+    "${sbox}/usr/local/bin" \
+    "${sbox}/etc/xiaov2b-node" \
+    "${sbox}/etc/systemd/system" \
+    "${sbox}/var/lib/xiaov2b-node/cache" \
+    "${sbox}/var/lib/xiaov2b-node/certs" \
+    "${sbox}/run"
+
+  make_tagged_bin "${sbox}/usr/local/bin/xiaov2b-node" "ORIG"
+  make_tagged_cli "${sbox}/usr/local/bin/xnode" "ORIG"
+  cp "$VALID_CONF" "${sbox}/etc/xiaov2b-node/config.yml"
+  printf '# UNIT_TAG=ORIG\n[Unit]\nDescription=old\n' > "${sbox}/etc/systemd/system/xiaov2b-node.service"
+
+  # Mock curl serving from $REL_DIR and logging Authorization header & URLs
+  cat > "${mockbin}/curl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+auth=""
+write_out=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    -H)
+      if [[ "\$2" == Authorization:* ]]; then
+        auth="\$2"
+      fi
+      shift 2
+      ;;
+    -w) write_out="\$2"; shift 2 ;;
+    --retry|--connect-timeout|--proto) shift 2 ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+printf '%s | %s\n' "\$auth" "\$url" >> "${sbox}/curl.log"
+
+if [[ "\$write_out" == "%{url_effective}" ]]; then
+  printf 'https://github.com/zimoceng/xnode/releases/tag/v1.1.5'
+  exit 0
+fi
+
+if [[ "\${MOCK_CURL_FAIL_CLI:-0}" == "1" && ( "\$url" == *"/xnode.sh" || "\$url" == *"/assets/102" ) ]]; then
+  exit 22
+fi
+
+case "\$url" in
+  *"/releases/tags/"*|*"/releases/latest")
+    printf '{"tag_name":"v1.1.5","assets":[{"id":101,"name":"%s"},{"id":102,"name":"xnode.sh"},{"id":103,"name":"sha256sums.txt"}]}' "${ASSET_NAME}"
+    ;;
+  *"/assets/101"|*"/${ASSET_NAME}")
+    cp "${REL_DIR}/${ASSET_NAME}" "\$out"
+    ;;
+  *"/assets/102"|*"/xnode.sh")
+    cp "${REL_DIR}/xnode.sh" "\$out"
+    ;;
+  *"/assets/103"|*"/sha256sums.txt")
+    cp "${REL_DIR}/sha256sums.txt" "\$out"
+    ;;
+  *)
+    echo "mock curl unexpected URL: \$url" >&2
+    exit 22
+    ;;
+esac
+EOF
+  chmod 0755 "${mockbin}/curl"
+
+  # Mock systemctl tracking call sequence & configurable restart failures
+  cat > "${mockbin}/systemctl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "\$*" >> "${sbox}/systemctl.log"
+cmd="\${1:-}"
+count_file="${sbox}/restart_count"
+case "\$cmd" in
+  restart)
+    cnt=0
+    if [[ -f "\$count_file" ]]; then
+      cnt="\$(cat "\$count_file")"
+    fi
+    cnt=\$((cnt + 1))
+    echo "\$cnt" > "\$count_file"
+    mode="\${MOCK_SYSTEMCTL_MODE:-ok}"
+    if [[ "\$mode" == "fail_first" && "\$cnt" -eq 1 ]]; then
+      exit 1
+    fi
+    if [[ "\$mode" == "fail_both" ]]; then
+      exit 1
+    fi
+    exit 0
+    ;;
+  is-active)
+    mode="\${MOCK_SYSTEMCTL_MODE:-ok}"
+    cnt=0
+    if [[ -f "\$count_file" ]]; then
+      cnt="\$(cat "\$count_file")"
+    fi
+    if [[ "\$mode" == "fail_both" ]]; then
+      exit 3
+    fi
+    if [[ "\$mode" == "fail_first_inactive" && "\$cnt" -eq 1 ]]; then
+      exit 3
+    fi
+    exit 0
+    ;;
+  daemon-reload|enable|status)
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "${mockbin}/systemctl"
+
+  cat > "${mockbin}/journalctl" <<'EOF'
+#!/usr/bin/env bash
+echo "mock journalctl output"
+EOF
+  cat > "${mockbin}/timedatectl" <<'EOF'
+#!/usr/bin/env bash
+echo "yes"
+EOF
+  cat > "${mockbin}/sysctl" <<'EOF'
+#!/usr/bin/env bash
+case "${2:-}" in
+  *congestion*) echo "bbr" ;;
+  *qdisc*) echo "fq" ;;
+  *) echo "ok" ;;
+esac
+EOF
+  chmod 0755 "${mockbin}/journalctl" "${mockbin}/timedatectl" "${mockbin}/sysctl"
+  echo "$sbox"
+}
+
+run_install() {
+  local sbox="$1"
+  shift
+  local out_file="${sbox}/install.out"
+  local rc=0
+  PATH="${sbox}/mockbin:${PATH}" \
+    XNODE_TEST_ROOT="$sbox" \
+    XNODE_TEST_READY_SLEEP="0" \
+    bash "${ROOT_DIR}/scripts/install.sh" "$@" >"$out_file" 2>&1 || rc=$?
+  return "$rc"
+}
+
+# --- Scenario 1: Normal upgrade preserving config ---
+S1="$(setup_sandbox s1)"
+run_install "$S1" --version v1.1.5 || fail "S1 failed"
+assert_eq "$(bin_tag "${S1}/usr/local/bin/xiaov2b-node")" "NEW" "S1 bin"
+assert_eq "$(cli_tag "${S1}/usr/local/bin/xnode")" "NEW" "S1 cli"
+assert_file_contains "${S1}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S1 conf preserved"
+assert_file_not_contains "${S1}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S1 unit updated"
+assert_file_contains "${S1}/systemctl.log" "restart xiaov2b-node" "S1 restarted"
+assert_file_contains "${S1}/systemctl.log" "is-active --quiet xiaov2b-node" "S1 readiness checked"
+pass "Scenario 1: Normal upgrade preserving config"
+
+# --- Scenario 2: CLI download failure -> main binary MUST stay ORIG! ---
+S2="$(setup_sandbox s2)"
+rc=0
+MOCK_CURL_FAIL_CLI=1 run_install "$S2" --version v1.1.5 || rc=$?
+if [[ "$rc" -eq 0 ]]; then fail "S2 expected non-zero exit"; fi
+assert_eq "$(bin_tag "${S2}/usr/local/bin/xiaov2b-node")" "ORIG" "S2 main bin untouched"
+assert_eq "$(cli_tag "${S2}/usr/local/bin/xnode")" "ORIG" "S2 cli untouched"
+assert_file_contains "${S2}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S2 unit untouched"
+assert_file_contains "${S2}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S2 conf untouched"
+pass "Scenario 2: CLI download failure leaves zero live files mutated"
+
+# --- Scenario 3: --config fails -check -> zero live files mutated! ---
+S3="$(setup_sandbox s3)"
+rc=0
+run_install "$S3" --version v1.1.5 --config "$INVALID_CONF" || rc=$?
+if [[ "$rc" -eq 0 ]]; then fail "S3 expected non-zero exit"; fi
+assert_eq "$(bin_tag "${S3}/usr/local/bin/xiaov2b-node")" "ORIG" "S3 bin untouched"
+assert_eq "$(cli_tag "${S3}/usr/local/bin/xnode")" "ORIG" "S3 cli untouched"
+assert_file_contains "${S3}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S3 unit untouched"
+assert_file_contains "${S3}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S3 conf untouched"
+pass "Scenario 3: Invalid --config aborts preflight before touching live files"
+
+# --- Scenario 4: Valid --config, first restart fails, rollback restart succeeds -> ALL 4 restored! ---
+S4="$(setup_sandbox s4)"
+rc=0
+MOCK_SYSTEMCTL_MODE=fail_first run_install "$S4" --version v1.1.5 --config "$NEW_VALID_CONF" || rc=$?
+assert_eq "$rc" "1" "S4 exit code"
+assert_eq "$(bin_tag "${S4}/usr/local/bin/xiaov2b-node")" "ORIG" "S4 bin rolled back"
+assert_eq "$(cli_tag "${S4}/usr/local/bin/xnode")" "ORIG" "S4 cli rolled back"
+assert_file_contains "${S4}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S4 unit rolled back"
+assert_file_contains "${S4}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S4 conf rolled back"
+assert_file_contains "${S4}/install.out" "文件恢复完成" "S4 reports file restore"
+assert_file_contains "${S4}/install.out" "节点就绪确认" "S4 reports old service ready"
+pass "Scenario 4: First restart failure rolls back ALL 4 files and confirms old service ready"
+
+# --- Scenario 5: Double restart failure -> ALL 4 restored, MUST NOT report service recovered! ---
+S5="$(setup_sandbox s5)"
+rc=0
+MOCK_SYSTEMCTL_MODE=fail_both run_install "$S5" --version v1.1.5 --config "$NEW_VALID_CONF" || rc=$?
+assert_eq "$rc" "1" "S5 exit code"
+assert_eq "$(bin_tag "${S5}/usr/local/bin/xiaov2b-node")" "ORIG" "S5 bin rolled back"
+assert_eq "$(cli_tag "${S5}/usr/local/bin/xnode")" "ORIG" "S5 cli rolled back"
+assert_file_contains "${S5}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S5 unit rolled back"
+assert_file_contains "${S5}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S5 conf rolled back"
+assert_file_contains "${S5}/install.out" "文件恢复完成" "S5 reports file restore"
+assert_file_contains "${S5}/install.out" "节点未就绪" "S5 reports service NOT ready"
+assert_file_not_contains "${S5}/install.out" "节点就绪确认" "S5 must NOT claim ready"
+assert_file_not_contains "${S5}/install.out" "已自动回滚至上一可用版本" "S5 must NOT claim old false message"
+pass "Scenario 5: Double restart failure restores all 4 files and reports node NOT ready"
+
+# --- Scenario 6: Valid token + commented-out example REPLACE_WITH_YOUR_TOKEN -> MUST restart! ---
+S6="$(setup_sandbox s6)"
+cp "$COMMENTED_PH_CONF" "${S6}/etc/xiaov2b-node/config.yml"
+run_install "$S6" --version v1.1.5 || fail "S6 failed"
+assert_eq "$(bin_tag "${S6}/usr/local/bin/xiaov2b-node")" "NEW" "S6 bin updated"
+assert_file_contains "${S6}/systemctl.log" "restart xiaov2b-node" "S6 MUST restart service"
+assert_file_contains "${S6}/systemctl.log" "is-active --quiet xiaov2b-node" "S6 MUST verify active"
+assert_file_not_contains "${S6}/install.out" "暂不启动服务" "S6 must NOT skip start"
+pass "Scenario 6: Commented placeholder tokens do NOT skip -check or systemctl restart"
+
+# --- Scenario 7: Old config invalid, valid replacement --config provided -> succeeds! ---
+S7="$(setup_sandbox s7)"
+cp "$INVALID_CONF" "${S7}/etc/xiaov2b-node/config.yml"
+run_install "$S7" --version v1.1.5 --config "$NEW_VALID_CONF" || fail "S7 failed"
+assert_eq "$(bin_tag "${S7}/usr/local/bin/xiaov2b-node")" "NEW" "S7 bin updated"
+assert_file_contains "${S7}/etc/xiaov2b-node/config.yml" "CONF_TAG=NEW" "S7 replaced invalid conf"
+assert_file_contains "${S7}/systemctl.log" "restart xiaov2b-node" "S7 restarted"
+pass "Scenario 7: Valid --config succeeds even when old on-disk config is incompatible"
+
+# --- Scenario 8: Active uncommented placeholder -> installs cleanly and pauses startup ---
+S8="$(setup_sandbox s8)"
+cp "$ACTIVE_PH_CONF" "${S8}/etc/xiaov2b-node/config.yml"
+run_install "$S8" --version v1.1.5 || fail "S8 failed"
+assert_file_contains "${S8}/install.out" "暂不启动服务" "S8 pauses startup on active placeholder"
+assert_file_not_contains "${S8}/systemctl.log" "restart xiaov2b-node" "S8 does not restart unconfigured node"
+pass "Scenario 8: Active placeholder token cleanly pauses service startup"
+
+# --- Scenario 9: GH_TOKEN / GITHUB_TOKEN / --gh-token precedence ---
+S9A="$(setup_sandbox s9a)"
+GH_TOKEN="env-gh-secret" GITHUB_TOKEN="env-github-fallback" run_install "$S9A" --version v1.1.5 || fail "S9A failed"
+assert_file_contains "${S9A}/curl.log" "Authorization: Bearer env-gh-secret" "S9A preserves GH_TOKEN"
+
+S9B="$(setup_sandbox s9b)"
+GITHUB_TOKEN="env-github-fallback" run_install "$S9B" --version v1.1.5 || fail "S9B failed"
+assert_file_contains "${S9B}/curl.log" "Authorization: Bearer env-github-fallback" "S9B falls back to GITHUB_TOKEN"
+
+S9C="$(setup_sandbox s9c)"
+GH_TOKEN="env-gh-secret" run_install "$S9C" --version v1.1.5 --gh-token "cli-override-tok" || fail "S9C failed"
+assert_file_contains "${S9C}/curl.log" "Authorization: Bearer cli-override-tok" "S9C --gh-token overrides env"
+pass "Scenario 9: Token precedence (--gh-token > GH_TOKEN > GITHUB_TOKEN)"
+
+# --- Scenario 10: Exclusive upgrade lock (flock) rejects concurrent run ---
+if command -v flock >/dev/null 2>&1; then
+  S10="$(setup_sandbox s10)"
+  (
+    exec 9>"${S10}/run/xiaov2b-node-upgrade.lock"
+    flock -n 9
+    rc=0
+    run_install "$S10" --version v1.1.5 || rc=$?
+    assert_eq "$rc" "1" "S10 locked exit code"
+    assert_file_contains "${S10}/install.out" "安装/升级进程正在运行" "S10 lock error message"
+  )
+  pass "Scenario 10: Exclusive flock prevents concurrent upgrade race"
+fi
+
+# --- Scenario 11: xnode.sh append_node_block_safely across 0, 2, 4 space indents (EOF + trailing key) ---
+XNODE_HELPER="${WORK}/xnode_funcs.sh"
+# Source only function definitions from xnode.sh by stripping the final main dispatch call
+sed '/^main "\$@"$/d' "${ROOT_DIR}/scripts/xnode.sh" > "$XNODE_HELPER"
+
+NEW_BLK="${WORK}/append_blk.yml"
+cat > "$NEW_BLK" <<'EOF'
+  - name: appended-node
+    panel_url: "https://panel.example.com"
+    panel_token: "live-appended-token"
+    node_id: 99
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["deadbeef"]
+EOF
+
+for indent_case in "0:" "2:  " "4:    "; do
+  lbl="${indent_case%%:*}"
+  pad="${indent_case#*:}"
+  for placement in "eof" "mid"; do
+    src="${WORK}/indent_${lbl}_${placement}_src.yml"
+    dst="${WORK}/indent_${lbl}_${placement}_dst.yml"
+    cat > "$src" <<EOF
+dns:
+  strategy: prefer_ipv4
+nodes:
+${pad}- name: existing-node
+${pad}  panel_url: "https://panel.example.com"
+${pad}  panel_token: "live-existing-token"
+${pad}  node_id: 1
+${pad}  node_type: vless
+${pad}  reality:
+${pad}    dest: "example.com:443"
+${pad}    short_ids: ["a1b2c3d4"]
+EOF
+    if [[ "$placement" == "mid" ]]; then
+      cat >> "$src" <<'EOF'
+audit:
+  sniff: true
+EOF
+    fi
+    (
+      # shellcheck source=/dev/null
+      source "$XNODE_HELPER"
+      append_node_block_safely "$src" "$NEW_BLK" "$dst"
+    )
+    "$REAL_BIN" -check -c "$dst" >/dev/null || fail "S11 YAML check failed for indent=${lbl} placement=${placement}"
+    assert_file_contains "$dst" "appended-node" "S11 appended node present (${lbl}/${placement})"
+  done
+done
+pass "Scenario 11: xnode.sh append_node_block_safely valid for 0/2/4-space indents (EOF & mid-file)"
+
+# --- Scenario 12: xnode.sh cmd_check (commented placeholder) & cmd_report (text + JSON WARN/ERROR) ---
+(
+  # shellcheck source=/dev/null
+  source "$XNODE_HELPER"
+  # shellcheck disable=SC2034
+  BIN_PATH="$REAL_BIN"
+  # shellcheck disable=SC2034
+  CONF_FILE="$COMMENTED_PH_CONF"
+  cmd_check >/dev/null || fail "S12 cmd_check failed on commented-out placeholder config"
+)
+JSON_MOCKBIN="${WORK}/json_mockbin"
+mkdir -p "$JSON_MOCKBIN"
+cat > "${JSON_MOCKBIN}/journalctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' \
+  '{"time":"2027-01-01T00:00:01Z","level":"INFO","msg":"ignored"}' \
+  '{"time":"2027-01-01T00:00:02Z","level":"WARN","msg":"json-warn-sample"}' \
+  'time=2027-01-01T00:00:03Z level=ERROR msg="text-error-sample"'
+EOF
+chmod 0755 "${JSON_MOCKBIN}/journalctl"
+REPORT_OUT="$(
+  PATH="${JSON_MOCKBIN}:${PATH}" bash -c 'source "$1"; cmd_report' _ "${XNODE_HELPER}" 2>&1
+)"
+printf '%s\n' "$REPORT_OUT" > "${WORK}/report.out"
+assert_file_contains "${WORK}/report.out" "json-warn-sample" "S12 cmd_report matches JSON WARN"
+assert_file_contains "${WORK}/report.out" "text-error-sample" "S12 cmd_report matches text ERROR"
+pass "Scenario 12: xnode.sh cmd_check ignores comments and cmd_report matches text + JSON logs"
+
+echo "ALL 12 SCRIPT & ROLLBACK SCENARIOS PASSED!"

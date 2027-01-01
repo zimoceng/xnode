@@ -230,3 +230,39 @@ nodes:
 		t.Fatalf("M-1 REGRESSION: expected per-rule dns.unlock_rules[0].strategy=system to be rejected")
 	}
 }
+
+// P1-1: hasActivePlaceholderToken MUST ignore commented-out example tokens while rejecting active ones;
+// validateNodeCertDomains MUST match -check and startup identically.
+func TestP1_1_ActivePlaceholderCheckIgnoresComments(t *testing.T) {
+	withCommentedPlaceholders := `
+nodes:
+  - name: prod-vless
+    panel_url: "https://panel.example.com"
+    panel_token: "real-production-secret-token"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+  # - name: example-anytls
+  #   panel_token: "REPLACE_WITH_YOUR_TOKEN"
+  #   node_id: 2
+  #   node_type: anytls
+`
+	cfg, err := config.Parse([]byte(withCommentedPlaceholders))
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if hasActivePlaceholderToken(cfg) {
+		t.Fatalf("P1-1 REGRESSION: commented REPLACE_WITH_YOUR_TOKEN falsely triggered placeholder detection!")
+	}
+
+	activePlaceholder := strings.Replace(withCommentedPlaceholders, "real-production-secret-token", "REPLACE_WITH_YOUR_TOKEN", 1)
+	cfgPh, err := config.Parse([]byte(activePlaceholder))
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if !hasActivePlaceholderToken(cfgPh) {
+		t.Fatalf("expected active REPLACE_WITH_YOUR_TOKEN to be detected as placeholder")
+	}
+}
