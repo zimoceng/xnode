@@ -25,8 +25,23 @@ PLAIN="\033[0m"
 
 info()  { echo -e "${CYAN}[INFO]${PLAIN} $*"; }
 ok()    { echo -e "${GREEN}[OK]${PLAIN} $*"; }
-warn()  { echo -e "${YELLOW}[WARN]${PLAIN} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${PLAIN} $*" >&2; }
 err()   { echo -e "${RED}[ERROR]${PLAIN} $*" >&2; }
+
+# 脚本级临时文件清理器（捕获 EXIT/INT/TERM，杜绝 Ctrl+C 遗留明文密钥临时文件，H-3）
+CLEANUP_PATHS=()
+register_cleanup() {
+  CLEANUP_PATHS+=("$1")
+}
+cleanup_all() {
+  local p
+  for p in "${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}"; do
+    if [[ -n "${p}" && -e "${p}" ]]; then
+      rm -rf -- "${p}" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup_all EXIT INT TERM
 
 if [[ ! "${GH_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   err "非法的 XNODE_REPO 环境变量: ${GH_REPO}（必须为 owner/repo 格式）"
@@ -92,13 +107,15 @@ show_dashboard() {
   fi
 
   if [[ -x "${BIN_PATH}" && -f "${CONF_FILE}" ]]; then
-    if check_out="$("${BIN_PATH}" -check -c "${CONF_FILE}" 2>&1)"; then
+    if check_out="$("${BIN_PATH}" -check -c "${CONF_FILE}" 2>/dev/null)"; then
       if grep -q "REPLACE_WITH_YOUR_TOKEN" "${CONF_FILE}" 2>/dev/null; then
         nodes_str="${YELLOW}模板未配置（请选 5 进入配置向导）${PLAIN}"
       else
+        check_out="${check_out%%$'\n'*}"
         nodes_str="${GREEN}${check_out#config OK }${PLAIN}"
       fi
     else
+      check_out="$("${BIN_PATH}" -check -c "${CONF_FILE}" 2>&1 || true)"
       nodes_str="${RED}配置校验失败: ${check_out}${PLAIN}"
     fi
   else
@@ -240,33 +257,49 @@ cmd_porthop() {
 
   echo -e "${BOLD}推荐的 Hysteria2 UDP 端口跳跃规则（网卡: ${iface}，${start_p}-${end_p} -> ${tgt_p}）：${PLAIN}"
   echo ""
-  echo -e "${CYAN}[方式 A: nftables (同时覆盖 IPv4/IPv6，幂等)]${PLAIN}"
-  echo "  nft add table inet xnode_hy2"
-  echo "  nft flush table inet xnode_hy2"
-  echo "  nft 'add chain inet xnode_hy2 prerouting { type nat hook prerouting priority dstnat; policy accept; }'"
-  echo "  nft add rule inet xnode_hy2 prerouting iifname \"${iface}\" udp dport ${start_p}-${end_p} redirect to :${tgt_p}"
+  echo -e "${CYAN}[方式 A: nftables (同时覆盖 IPv4/IPv6，按目标端口分链不覆盖其余节点)]${PLAIN}"
+  echo "  nft -f - <<'NFT'"
+  echo "  table inet xnode_hy2 {"
+  echo "    chain hop_${tgt_p} {"
+  echo "      iifname \"${iface}\" udp dport ${start_p}-${end_p} redirect to :${tgt_p}"
+  echo "    }"
+  echo "    chain prerouting {"
+  echo "      type nat hook prerouting priority dstnat; policy accept;"
+  echo "      jump hop_${tgt_p}"
+  echo "    }"
+  echo "  }"
+  echo "  NFT"
   echo ""
   echo -e "${CYAN}[方式 B: iptables + ip6tables]${PLAIN}"
-  echo "  iptables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -j REDIRECT --to-ports ${tgt_p}"
-  echo "  ip6tables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -j REDIRECT --to-ports ${tgt_p}"
+  echo "  iptables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -m comment --comment \"xnode-hy2-${tgt_p}\" -j REDIRECT --to-ports ${tgt_p}"
+  echo "  ip6tables -t nat -A PREROUTING -i ${iface} -p udp --dport ${start_p}:${end_p} -m comment --comment \"xnode-hy2-${tgt_p}\" -j REDIRECT --to-ports ${tgt_p}"
   echo ""
 
   if [[ ${EUID} -eq 0 ]]; then
     read -rp "是否立即通过 nftables/iptables 应用上述规则？[y/N]: " apply_ans
     if [[ "${apply_ans}" =~ ^[Yy]$ ]]; then
       if command -v nft >/dev/null 2>&1; then
-        nft add table inet xnode_hy2
-        nft flush table inet xnode_hy2
-        nft 'add chain inet xnode_hy2 prerouting { type nat hook prerouting priority dstnat; policy accept; }'
-        nft add rule inet xnode_hy2 prerouting iifname "${iface}" udp dport "${start_p}-${end_p}" redirect to :"${tgt_p}"
-        ok "已通过 nftables 幂等应用双栈 Hysteria2 UDP 端口跳跃规则 (${start_p}-${end_p} -> ${tgt_p})"
+        # 使用按端口独立子链 + 正确双引号的 iifname，避免覆盖同机其它 Hysteria2 节点并兼容含 -/./:/@ 的网卡名 (M-2)
+        local hop_chain="hop_${tgt_p}"
+        nft -f - <<EOF
+add table inet xnode_hy2
+add chain inet xnode_hy2 prerouting { type nat hook prerouting priority dstnat; policy accept; }
+add chain inet xnode_hy2 ${hop_chain}
+flush chain inet xnode_hy2 ${hop_chain}
+add rule inet xnode_hy2 ${hop_chain} iifname "${iface}" udp dport ${start_p}-${end_p} redirect to :${tgt_p}
+EOF
+        if ! nft list chain inet xnode_hy2 prerouting 2>/dev/null | grep -q "jump ${hop_chain}"; then
+          nft add rule inet xnode_hy2 prerouting jump "${hop_chain}"
+        fi
+        ok "已通过 nftables 幂等应用双栈 Hysteria2 UDP 端口跳跃规则 (${start_p}-${end_p} -> ${tgt_p}，独立链 ${hop_chain})"
         info "重启持久化提示: 可按发行版需要执行 nft list ruleset > /etc/nftables.conf 并启用 nftables 服务。"
       elif command -v iptables >/dev/null 2>&1; then
-        iptables -t nat -C PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}" 2>/dev/null \
-          || iptables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}"
+        local ipt_comment="xnode-hy2-${tgt_p}"
+        iptables -t nat -C PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -m comment --comment "${ipt_comment}" -j REDIRECT --to-ports "${tgt_p}" 2>/dev/null \
+          || iptables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -m comment --comment "${ipt_comment}" -j REDIRECT --to-ports "${tgt_p}"
         if command -v ip6tables >/dev/null 2>&1; then
-          ip6tables -t nat -C PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}" 2>/dev/null \
-            || ip6tables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "${tgt_p}" || true
+          ip6tables -t nat -C PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -m comment --comment "${ipt_comment}" -j REDIRECT --to-ports "${tgt_p}" 2>/dev/null \
+            || ip6tables -t nat -A PREROUTING -i "${iface}" -p udp --dport "${start_p}:${end_p}" -m comment --comment "${ipt_comment}" -j REDIRECT --to-ports "${tgt_p}" || true
         fi
         ok "已通过 iptables/ip6tables 应用 Hysteria2 UDP 端口跳跃规则 (${start_p}-${end_p} -> ${tgt_p})"
         info "重启持久化提示: 请使用 iptables-persistent / netfilter-persistent save 保存规则。"
@@ -392,12 +425,13 @@ cmd_edit() {
 
   local tmp_copy=""
   tmp_copy="$(mktemp "${CONF_DIR}/.config.edit.XXXXXX")"
-  trap 'rm -f -- "${tmp_copy:-}"' RETURN
+  register_cleanup "${tmp_copy}"
   install -m 0600 -o root -g root "${CONF_FILE}" "${tmp_copy}"
 
   "${editor}" "${tmp_copy}"
 
   if cmp -s "${CONF_FILE}" "${tmp_copy}"; then
+    rm -f -- "${tmp_copy}"
     info "配置内容未变更。"
     return 0
   fi
@@ -405,12 +439,14 @@ cmd_edit() {
   if "${BIN_PATH}" -check -c "${tmp_copy}"; then
     install -m 0640 -o root -g "${SERVICE_NAME}" "${CONF_FILE}" "${CONF_FILE}.bak"
     install -m 0640 -o root -g "${SERVICE_NAME}" "${tmp_copy}" "${CONF_FILE}"
+    rm -f -- "${tmp_copy}"
     ok "配置已保存并通过校验（旧配置已备份至 ${CONF_FILE}.bak）"
     read -rp "是否立即安全重启 ${SERVICE_NAME} 使新配置生效？[Y/n]: " ans
     if [[ ! "${ans}" =~ ^[Nn]$ ]]; then
       cmd_restart
     fi
   else
+    rm -f -- "${tmp_copy}"
     err "新配置校验失败，未覆盖线上配置！原配置保持不变。"
     return 1
   fi
@@ -443,19 +479,26 @@ detect_gomemlimit() {
   fi
 }
 
-# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（即使 nodes: 不在文件末尾也不会破坏结构）
+# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（兼容 nodes: []、0 缩进 "- name:" 及 nodes: 不在文件末尾，M-14）
 append_node_block_safely() {
   local src_file="$1"
   local block_file="$2"
   local dst_file="$3"
   awk -v blk="$block_file" '
     BEGIN { in_nodes = 0; inserted = 0 }
+    /^nodes:[[:space:]]*\[\][[:space:]]*(#.*)?$/ {
+      print "nodes:"
+      while ((getline line < blk) > 0) print line
+      close(blk)
+      inserted = 1
+      next
+    }
     /^nodes:[[:space:]]*(#.*)?$/ {
       in_nodes = 1
       print
       next
     }
-    in_nodes && /^[^[:space:]#]/ {
+    in_nodes && /^[^[:space:]#-]/ {
       while ((getline line < blk) > 0) print line
       close(blk)
       inserted = 1
@@ -685,7 +728,8 @@ cmd_wizard() {
   local tmp_cfg="" tmp_blk="" mem_limit
   tmp_cfg="$(mktemp "${CONF_DIR}/.config.wizard.XXXXXX")"
   tmp_blk="$(mktemp "${CONF_DIR}/.config.nodeblk.XXXXXX")"
-  trap 'rm -f -- "${tmp_cfg:-}" "${tmp_blk:-}"' RETURN
+  register_cleanup "${tmp_cfg}"
+  register_cleanup "${tmp_blk}"
   chmod 0600 "${tmp_cfg}" "${tmp_blk}"
   mem_limit="$(detect_gomemlimit)"
 
@@ -748,12 +792,14 @@ EOF
       install -m 0640 -o root -g "${SERVICE_NAME}" "${CONF_FILE}" "${CONF_FILE}.bak"
     fi
     install -m 0640 -o root -g "${SERVICE_NAME}" "${tmp_cfg}" "${CONF_FILE}"
+    rm -f -- "${tmp_cfg}" "${tmp_blk}"
     ok "已写入 ${CONF_FILE}"
     read -rp "是否立即启动 / 重启 ${SERVICE_NAME}？[Y/n]: " ans
     if [[ ! "${ans}" =~ ^[Nn]$ ]]; then
       cmd_restart
     fi
   else
+    rm -f -- "${tmp_cfg}" "${tmp_blk}"
     err "生成配置校验失败：${check_out}"
     err "线上配置未被修改，请检查输入（例如是否与已有节点 node_id 重复）。"
     return 1
@@ -812,7 +858,7 @@ cmd_update() {
 
   local tmp_dir="" base_url expected_sha actual_sha
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf -- "${tmp_dir:-}"' RETURN
+  register_cleanup "${tmp_dir}"
 
   base_url="https://github.com/${GH_REPO}/releases/download/${resolved_tag}"
   info "正在从不可变发布页 ${resolved_tag} 下载并校验 install.sh..."
@@ -862,6 +908,18 @@ cmd_uninstall() {
   if command -v nft >/dev/null 2>&1; then
     nft delete table inet xnode_hy2 2>/dev/null || true
   fi
+  # 清理 iptables / ip6tables 中带 xnode-hy2- 标记的端口跳跃规则 (M-2)
+  local ipt_bin rule_line del_args
+  for ipt_bin in iptables ip6tables; do
+    if command -v "${ipt_bin}" >/dev/null 2>&1; then
+      while IFS= read -r rule_line; do
+        [[ -z "${rule_line}" ]] && continue
+        del_args="${rule_line#-A }"
+        # shellcheck disable=SC2086
+        "${ipt_bin}" -t nat -D ${del_args} 2>/dev/null || true
+      done < <("${ipt_bin}" -t nat -S PREROUTING 2>/dev/null | grep 'xnode-hy2-' || true)
+    fi
+  done
 
   if [[ -d "${CONF_DIR}" ]]; then
     read -rp "是否同时删除配置目录 ${CONF_DIR} 与缓存目录 /var/lib/xiaov2b-node？[y/N，默认保留]: " del_conf
@@ -922,22 +980,23 @@ interactive_menu() {
     echo -e "${CYAN}=================================================${PLAIN}"
     read -rp "请输入功能编号 [0-15]: " choice
     echo ""
+    # 在子 Shell 中执行菜单动作，既保持函数内部 set -e 生效，又避免单次失败退出交互菜单 (H-3)
     case "${choice}" in
-      1)  cmd_start || true; pause_menu ;;
-      2)  cmd_stop || true; pause_menu ;;
-      3)  cmd_restart || true; pause_menu ;;
-      4)  cmd_log; pause_menu ;;
-      5)  cmd_wizard || true; pause_menu ;;
-      6)  cmd_edit || true; pause_menu ;;
-      7)  cmd_config || true; pause_menu ;;
-      8)  cmd_check || true; pause_menu ;;
-      9)  cmd_dns_test || true; pause_menu ;;
-      10) cmd_cert || true; pause_menu ;;
-      11) cmd_reality_key || true; pause_menu ;;
-      12) cmd_porthop || true; pause_menu ;;
-      13) cmd_report || true; pause_menu ;;
-      14) cmd_update || true; pause_menu ;;
-      15) cmd_uninstall || true; pause_menu ;;
+      1)  ( cmd_start ) || true; pause_menu ;;
+      2)  ( cmd_stop ) || true; pause_menu ;;
+      3)  ( cmd_restart ) || true; pause_menu ;;
+      4)  ( cmd_log ) || true; pause_menu ;;
+      5)  ( cmd_wizard ) || true; pause_menu ;;
+      6)  ( cmd_edit ) || true; pause_menu ;;
+      7)  ( cmd_config ) || true; pause_menu ;;
+      8)  ( cmd_check ) || true; pause_menu ;;
+      9)  ( cmd_dns_test ) || true; pause_menu ;;
+      10) ( cmd_cert ) || true; pause_menu ;;
+      11) ( cmd_reality_key ) || true; pause_menu ;;
+      12) ( cmd_porthop ) || true; pause_menu ;;
+      13) ( cmd_report ) || true; pause_menu ;;
+      14) ( cmd_update ) || true; pause_menu ;;
+      15) ( cmd_uninstall ) || true; [[ ! -x "${BIN_PATH}" ]] && exit 0; pause_menu ;;
       0)  exit 0 ;;
       *)  warn "无效选项: ${choice}"; sleep 1 ;;
     esac

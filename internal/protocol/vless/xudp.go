@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xiaov2b-node/internal/audit"
@@ -42,6 +43,7 @@ type xudpSession struct {
 	pc         *net.UDPConn
 	defaultDst string
 	defaultPt  int
+	lastActive atomic.Int64 // unix nanos for bidirectional idle tracking (M-10)
 	closed     sync.Once
 }
 
@@ -60,11 +62,13 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 	}
 
 	var (
-		writeMu  sync.Mutex
-		sessMu   sync.Mutex
-		sessions = make(map[uint16]*xudpSession, 8)
-		wg       sync.WaitGroup
+		writeMu         sync.Mutex
+		sessMu          sync.Mutex
+		sessions        = make(map[uint16]*xudpSession, 8)
+		wg              sync.WaitGroup
+		streamLastTouch atomic.Int64
 	)
+	streamLastTouch.Store(time.Now().UnixNano())
 
 	closeSession := func(sid uint16) {
 		sessMu.Lock()
@@ -151,8 +155,17 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 				_ = xs.pc.SetReadDeadline(time.Now().Add(idle))
 				n, fromAddr, err := xs.pc.ReadFromUDP(buf)
 				if err != nil {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						// Only expire if BOTH upload and download have been idle for >= idle (M-10).
+						if time.Since(time.Unix(0, xs.lastActive.Load())) < idle {
+							continue
+						}
+					}
 					return
 				}
+				nowNs := time.Now().UnixNano()
+				xs.lastActive.Store(nowNs)
+				streamLastTouch.Store(nowNs)
 				if n > 65535 {
 					continue
 				}
@@ -172,8 +185,14 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 	for {
 		_ = stream.SetReadDeadline(time.Now().Add(idle))
 		if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if time.Since(time.Unix(0, streamLastTouch.Load())) < idle {
+					continue
+				}
+			}
 			return
 		}
+		streamLastTouch.Store(time.Now().UnixNano())
 		metaLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 		if metaLen < 4 || metaLen > 1024 {
 			return
@@ -234,6 +253,7 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 				defaultDst: host,
 				defaultPt:  port,
 			}
+			xs.lastActive.Store(time.Now().UnixNano())
 			sessMu.Lock()
 			sessions[sid] = xs
 			sessMu.Unlock()
@@ -255,9 +275,12 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 			}
 			dstHost, dstPort := xs.defaultDst, xs.defaultPt
 			if len(meta) > 4 {
-				if netType, h, p, err := parseXUDPTarget(meta[4:]); err == nil && netType == xudpNetUDP && p > 0 {
-					dstHost, dstPort = h, p
+				netType, h, p, err := parseXUDPTarget(meta[4:])
+				if err != nil || netType != xudpNetUDP || p <= 0 || p > 65535 {
+					// Malformed explicit target in Keep frame MUST be dropped, never routed to defaultDst (M-10).
+					continue
 				}
+				dstHost, dstPort = h, p
 			}
 			if len(payload) > 0 {
 				if err := s.sendXUDPPacket(ctx, xs, dstHost, dstPort, payload, handle); err != nil {
@@ -272,15 +295,20 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 }
 
 func (s *Server) sendXUDPPacket(ctx context.Context, xs *xudpSession, host string, port int, payload []byte, handle *limiter.UserHandle) error {
+	xs.lastActive.Store(time.Now().UnixNano())
+	// Account upload BEFORE audit/DNS drops so blocked/invalid flood packets still hit speed limits (M-10).
+	if err := handle.RecordUpload(ctx, len(payload)); err != nil {
+		return err
+	}
 	if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
 		return nil
 	}
-	dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, host)
+	// Bound per-packet DNS lookup to avoid long head-of-line stalls on the mux stream (M-10).
+	dnsCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	dstIP, err := s.deps.Dialer.ResolveAndCheckIP(dnsCtx, host)
+	cancel()
 	if err != nil {
 		return nil // drop blocked/unresolvable packet without tearing down the entire mux session
-	}
-	if err := handle.RecordUpload(ctx, len(payload)); err != nil {
-		return err
 	}
 	_, _ = xs.pc.WriteToUDP(payload, &net.UDPAddr{IP: dstIP, Port: port})
 	return nil
@@ -306,7 +334,7 @@ func parseXUDPTarget(b []byte) (netType byte, host string, port int, err error) 
 			return 0, "", 0, io.ErrUnexpectedEOF
 		}
 		dLen := int(rest[0])
-		if len(rest) < 1+dLen {
+		if dLen == 0 || len(rest) < 1+dLen {
 			return 0, "", 0, io.ErrUnexpectedEOF
 		}
 		host = string(rest[1 : 1+dLen])

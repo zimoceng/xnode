@@ -103,14 +103,24 @@ func (d *Dialer) DialTCP(ctx context.Context, host string, port int) (net.Conn, 
 		return nil, err
 	}
 
-	// 2. Optional SOCKS5 chain outbound for matched non-IP domains
+	// 2. Optional SOCKS5 chain outbound for matched non-IP domains (Fail-Closed SSRF check, H-9!)
 	if d.Chain != nil && host != "" {
 		if ob := d.Chain.Match(host); ob != nil {
-			// Guard against attacker domain resolving to residential SOCKS5 LAN / cloud metadata (P0-8):
-			// when BlockPrivate is enabled and local DNS is available, verify resolved IP is non-private.
-			if d.IPFilter != nil && d.IPFilter.BlockPrivate && d.DNS != nil {
-				if ip, rErr := d.DNS.ResolveOne(ctx, host); rErr == nil && d.IPFilter.IsBlocked(ip) {
-					return nil, fmt.Errorf("%w: chain target %s resolved to blocked IP", ErrBlockedBySSRF, host)
+			if d.IPFilter != nil && d.IPFilter.BlockPrivate {
+				if d.IPFilter.IsBlockedInternalHostname(host) {
+					return nil, fmt.Errorf("%w: internal hostname %s blocked on chain outbound", ErrBlockedBySSRF, host)
+				}
+				if d.DNS == nil {
+					return nil, fmt.Errorf("%w: cannot verify chain target %s without DNS", ErrBlockedBySSRF, host)
+				}
+				ips, rErr := d.DNS.ResolveAll(ctx, host)
+				if rErr != nil {
+					return nil, fmt.Errorf("%w: chain target %s pre-resolution failed (fail-closed): %v", ErrBlockedBySSRF, host, rErr)
+				}
+				for _, ip := range ips {
+					if d.IPFilter.IsBlocked(ip) {
+						return nil, fmt.Errorf("%w: chain target %s resolved to blocked IP", ErrBlockedBySSRF, host)
+					}
 				}
 			}
 			return dialSOCKS5TCP(ctx, ob, host, port, d.DialTimeout)
@@ -177,8 +187,17 @@ func (d *Dialer) ResolveAndCheckIP(ctx context.Context, host string) (net.IP, er
 
 // CopyBidiTCP relays traffic bidirectionally using bounded 32KB pooled buffers,
 // reassembling the initial payload up to 8KB to defeat 1-byte fragmentation bypasses on BT/SNI sniffing (P0-9).
+// Only performs TCP half-close on genuine io.EOF; on eviction/close/write errors immediately closes BOTH
+// sides so targetConn never leaks for TCPIdleTimeout (H-10)!
 func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Conn, handle *limiter.UserHandle, idleTimeout time.Duration) {
 	tracked := limiter.NewTrackedConn(ctx, clientConn, handle)
+	var abortOnce sync.Once
+	abortBoth := func() {
+		abortOnce.Do(func() {
+			_ = clientConn.Close()
+			_ = targetConn.Close()
+		})
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -193,20 +212,23 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 			firstChunk, rErr := audit.ReadSniffBuffer(tracked)
 			if len(firstChunk) > 0 {
 				if d.InspectFirstPayload(firstChunk) != nil {
-					_ = targetConn.Close()
-					_ = clientConn.Close()
+					abortBoth()
 					return
 				}
 				if idleTimeout > 0 {
 					_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
 				if _, wErr := targetConn.Write(firstChunk); wErr != nil {
-					halfCloseWrite(targetConn)
+					abortBoth()
 					return
 				}
 			}
 			if rErr != nil {
-				halfCloseWrite(targetConn)
+				if errors.Is(rErr, io.EOF) {
+					halfCloseWrite(targetConn)
+				} else {
+					abortBoth()
+				}
 				return
 			}
 		}
@@ -225,14 +247,19 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 					_ = targetConn.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
 				if _, wErr := targetConn.Write(buf[:nr]); wErr != nil {
-					break
+					abortBoth()
+					return
 				}
 			}
 			if rErr != nil {
-				break
+				if errors.Is(rErr, io.EOF) {
+					halfCloseWrite(targetConn)
+				} else {
+					abortBoth()
+				}
+				return
 			}
 		}
-		halfCloseWrite(targetConn)
 	}()
 
 	// Target -> Client (download)
@@ -252,14 +279,19 @@ func (d *Dialer) CopyBidiTCP(ctx context.Context, clientConn, targetConn net.Con
 					_ = clientConn.SetWriteDeadline(time.Now().Add(idleTimeout))
 				}
 				if _, wErr := tracked.Write(buf[:nr]); wErr != nil {
-					break
+					abortBoth()
+					return
 				}
 			}
 			if rErr != nil {
-				break
+				if errors.Is(rErr, io.EOF) {
+					halfCloseWrite(clientConn)
+				} else {
+					abortBoth()
+				}
+				return
 			}
 		}
-		halfCloseWrite(clientConn)
 	}()
 
 	wg.Wait()

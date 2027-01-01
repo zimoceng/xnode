@@ -80,25 +80,42 @@ type ACMEManager struct {
 	renewStarted atomic.Bool
 }
 
-// Process-wide shared manager registry keyed by (certDir, mode, sorted domains) so multi-node
-// configs sharing one domain never race on disk writes or Let's Encrypt rate limits (P1-9).
+// Process-wide shared manager registry keyed by normalized disk storage key (certDir + primaryDomain)
+// so multi-node configs sharing a certificate path never race on disk writes or Let's Encrypt rate limits (H-1).
 var (
 	sharedACMEMu   sync.Mutex
 	sharedACMEMgrs = make(map[string]*ACMEManager)
+	acctKeyMu      sync.Mutex
 )
 
 func getOrCreateSharedACMEManager(opts ACMEOptions) (*ACMEManager, error) {
-	sorted := append([]string(nil), opts.Domains...)
-	sort.Strings(sorted)
+	if len(opts.Domains) == 0 {
+		return nil, errors.New("acme requires at least one domain (set cert_domain or sni)")
+	}
 	dir := strings.TrimSpace(opts.CertDir)
 	if dir == "" {
 		dir = "/var/lib/xiaov2b-node/certs"
 	}
-	key := strings.ToLower(strings.TrimSpace(opts.Mode)) + "|" + filepath.Clean(dir) + "|" + strings.Join(sorted, ",")
+	certPath, _ := CertPathsForDomain(dir, opts.Domains[0])
+	key := filepath.Clean(certPath)
+
+	wantMode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	wantKL, err := NormalizeKeyLength(opts.KeyLength)
+	if err != nil {
+		return nil, err
+	}
+	wantSorted := append([]string(nil), opts.Domains...)
+	sort.Strings(wantSorted)
 
 	sharedACMEMu.Lock()
 	defer sharedACMEMu.Unlock()
 	if existing, ok := sharedACMEMgrs[key]; ok {
+		exSorted := append([]string(nil), existing.opts.Domains...)
+		sort.Strings(exSorted)
+		if existing.opts.Mode != wantMode || existing.opts.KeyLength != wantKL || strings.Join(exSorted, ",") != strings.Join(wantSorted, ",") {
+			return nil, fmt.Errorf("conflicting ACME settings for certificate path %q (existing mode=%s key=%s domains=%v vs new mode=%s key=%s domains=%v)",
+				key, existing.opts.Mode, existing.opts.KeyLength, exSorted, wantMode, wantKL, wantSorted)
+		}
 		return existing, nil
 	}
 	mgr, err := NewACMEManager(opts)
@@ -107,6 +124,18 @@ func getOrCreateSharedACMEManager(opts ACMEOptions) (*ACMEManager, error) {
 	}
 	sharedACMEMgrs[key] = mgr
 	return mgr, nil
+}
+
+func evictSharedACMEManagerIfUncached(mgr *ACMEManager) {
+	if mgr == nil || mgr.activeCert.Load() != nil {
+		return
+	}
+	key := filepath.Clean(mgr.certPath)
+	sharedACMEMu.Lock()
+	if cur, ok := sharedACMEMgrs[key]; ok && cur == mgr && cur.activeCert.Load() == nil {
+		delete(sharedACMEMgrs, key)
+	}
+	sharedACMEMu.Unlock()
 }
 
 // NormalizeKeyLength validates and canonicalizes soga-style cert_key_length values.
@@ -346,12 +375,14 @@ func (m *ACMEManager) EnsureCert(ctx context.Context) error {
 	return nil
 }
 
-// EnsureRenewLoopStarted starts at most one background renewal loop per shared ACMEManager (P1-9).
-func (m *ACMEManager) EnsureRenewLoopStarted(ctx context.Context) {
+// EnsureRenewLoopStarted starts at most one process-scoped background renewal loop per shared
+// ACMEManager (H-1: bound to context.Background() rather than a single node's ctx so stopping one
+// node in a multi-node deployment NEVER terminates renewal for sibling nodes!).
+func (m *ACMEManager) EnsureRenewLoopStarted(_ context.Context) {
 	if !m.renewStarted.CompareAndSwap(false, true) {
 		return
 	}
-	m.StartRenewLoop(ctx)
+	m.StartRenewLoop(context.Background())
 }
 
 // StartRenewLoop checks certificate validity every 12h and hot-renews seamlessly 30 days before expiry.
@@ -567,7 +598,11 @@ func (m *ACMEManager) solveAuthz(ctx context.Context, client *acme.Client, authz
 }
 
 func (m *ACMEManager) loadOrCreateAccountKey() (crypto.Signer, error) {
-	if raw, err := os.ReadFile(m.acctPath); err == nil {
+	acctKeyMu.Lock()
+	defer acctKeyMu.Unlock()
+
+	raw, err := os.ReadFile(m.acctPath)
+	if err == nil {
 		if blk, _ := pem.Decode(raw); blk != nil {
 			if k, err := x509.ParseECPrivateKey(blk.Bytes); err == nil {
 				return k, nil
@@ -578,7 +613,12 @@ func (m *ACMEManager) loadOrCreateAccountKey() (crypto.Signer, error) {
 				}
 			}
 		}
+		return nil, fmt.Errorf("existing ACME account key %q is corrupt or unreadable PEM (refusing to overwrite)", m.acctPath)
 	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read ACME account key %q: %w", m.acctPath, err)
+	}
+
 	if err := os.MkdirAll(filepath.Dir(m.acctPath), 0o750); err != nil {
 		return nil, err
 	}
@@ -662,7 +702,15 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // --- Shared temporary HTTP-01 listener registry (hardened with full timeouts & forced Close, P2-10) ---

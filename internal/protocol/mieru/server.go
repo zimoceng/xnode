@@ -13,6 +13,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apicommon "github.com/enfein/mieru/v3/apis/common"
@@ -49,7 +50,9 @@ var udpBufPool = sync.Pool{
 type Server struct {
 	deps protocol.Deps
 
+	opMu          sync.Mutex // serializes Start / UpdateConfig / Close lifecycle transitions (H-4)
 	mu            sync.Mutex
+	closed        bool
 	parentCtx     context.Context
 	mux           *mproto.Mux
 	lastUsers     []panel.User
@@ -63,6 +66,11 @@ func New(deps protocol.Deps) *Server {
 }
 
 func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.closed {
+		return errors.New("mieru server already closed")
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 
 	listenIP := s.deps.PanelConfig.ListenIP
@@ -138,6 +146,21 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	if nodeCfg == nil {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.mux == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	oldMux := s.mux
+	oldSummary := s.listenSummary
+	oldCancel := s.cancel
+	parentCtx := s.parentCtx
+	usersCopy := append([]panel.User(nil), s.lastUsers...)
+	s.mu.Unlock()
+
 	listenIP := nodeCfg.ListenIP
 	if s.deps.NodeConfig.ListenIP != "" {
 		listenIP = s.deps.NodeConfig.ListenIP
@@ -150,6 +173,9 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 		return err
 	}
 	newSummary := formatBindings(listenIP, bindings)
+	if newSummary == oldSummary {
+		return nil
+	}
 	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIP, bindings, s.deps.NodeConfig.MTU)
 	if err != nil {
 		return err
@@ -159,26 +185,16 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 		return err
 	}
 
-	s.mu.Lock()
-	oldMux := s.mux
-	oldSummary := s.listenSummary
-	oldCancel := s.cancel
-	parentCtx := s.parentCtx
-	usersCopy := append([]panel.User(nil), s.lastUsers...)
-	s.mu.Unlock()
-
-	if oldMux == nil {
-		return nil
-	}
-	if newSummary == oldSummary {
-		return nil
-	}
-
-	// Rebuild Mux cleanly when ports/transport change so removed ports never leak bound listeners!
+	// Close old Mux & clear listenSummary so a failed restart can cleanly recover on next UpdateConfig (H-4)!
 	if oldCancel != nil {
 		oldCancel()
 	}
 	_ = oldMux.Close()
+	s.mu.Lock()
+	s.mux = nil
+	s.cancel = nil
+	s.listenSummary = ""
+	s.mu.Unlock()
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -201,11 +217,18 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 		return fmt.Errorf("restart mieru mux on config update: %w", err)
 	}
 
+	// Re-apply latest users after attaching newMux so concurrent UpdateUsers() is never lost (H-4)!
 	s.mu.Lock()
 	s.mux = newMux
 	s.cancel = cancel
 	s.listenSummary = newSummary
+	latestUsers := append([]panel.User(nil), s.lastUsers...)
 	s.mu.Unlock()
+	latestMieru := convertMieruUsers(latestUsers)
+	if len(latestMieru) == 0 {
+		latestMieru = placeholderUserMap()
+	}
+	newMux.SetServerUsers(latestMieru)
 
 	s.wg.Add(1)
 	go s.acceptLoop(ctx, newMux)
@@ -219,13 +242,14 @@ func (s *Server) ListenSummary() string {
 }
 
 func (s *Server) Close() error {
+	s.opMu.Lock()
 	s.mu.Lock()
+	s.closed = true
 	cancel := s.cancel
 	mux := s.mux
 	s.cancel = nil
 	s.mux = nil
 	s.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
@@ -233,8 +257,54 @@ func (s *Server) Close() error {
 	if mux != nil {
 		err = mux.Close()
 	}
+	s.opMu.Unlock()
 	s.wg.Wait()
 	return err
+}
+
+// deadlineStickyConn wraps enfein/mieru's Session net.Conn so read/write deadlines persist across
+// consecutive Read() calls (defeating upstream Session.Read's defer readDeadline.Store(0), H-5!).
+type deadlineStickyConn struct {
+	net.Conn
+	readDL  atomic.Int64 // unix nanos; 0 = none
+	writeDL atomic.Int64
+}
+
+func (c *deadlineStickyConn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
+
+func (c *deadlineStickyConn) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		c.readDL.Store(0)
+	} else {
+		c.readDL.Store(t.UnixNano())
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *deadlineStickyConn) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		c.writeDL.Store(0)
+	} else {
+		c.writeDL.Store(t.UnixNano())
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *deadlineStickyConn) Read(p []byte) (int, error) {
+	if dl := c.readDL.Load(); dl > 0 {
+		_ = c.Conn.SetReadDeadline(time.Unix(0, dl))
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *deadlineStickyConn) Write(p []byte) (int, error) {
+	if dl := c.writeDL.Load(); dl > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Unix(0, dl))
+	}
+	return c.Conn.Write(p)
 }
 
 func (s *Server) acceptLoop(ctx context.Context, mux *mproto.Mux) {
@@ -328,7 +398,8 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 		if err := model.WriteSocks5Response(proxyConn, constant.Socks5ReplySuccess, bind); err != nil {
 			return
 		}
-		s.deps.Dialer.CopyBidiTCP(ctx, proxyConn, targetConn, handle, s.deps.TCPIdleTimeout)
+		// Wrap with deadlineStickyConn so ReadSniffBuffer & CopyBidiTCP timeouts survive Session.Read's reset (H-5).
+		s.deps.Dialer.CopyBidiTCP(ctx, &deadlineStickyConn{Conn: proxyConn}, targetConn, handle, s.deps.TCPIdleTimeout)
 
 	case constant.Socks5UDPAssociateCmd:
 		if err := handle.AcquireUDPSession(); err != nil {
@@ -441,6 +512,9 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 			if err != nil {
 				return
 			}
+			if addr.Port <= 0 || addr.Port > 65535 {
+				continue
+			}
 			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
 				continue
 			}
@@ -476,6 +550,10 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 				addrPart := protocol.EncodeUDPAddr(fromAddr)
 				header = append([]byte{0, 0, 0}, addrPart...)
 				addrCache.Put(fromAddr.String(), header)
+			}
+			// Drop oversized datagrams (>65535 with header) instead of crashing the whole UDP associate session (M-13).
+			if len(header)+nr > 65535 {
+				continue
 			}
 			start := constant.Socks5MaxUDPHeaderLen - len(header)
 			copy(buf[start:constant.Socks5MaxUDPHeaderLen], header)

@@ -37,10 +37,11 @@ jobs:
           go vet ./...
           go test -v -race -count=1 -timeout 180s ./...
 
-      - name: Validate shell scripts and LF line endings
+      - name: Validate shell scripts, shellcheck, and LF line endings
         run: |
           bash -n scripts/install.sh
           bash -n scripts/xnode.sh
+          shellcheck -S warning scripts/install.sh scripts/xnode.sh
           ! grep -rn $'\r' scripts/ configs/
 
       - name: Verify cross-compilation (Linux amd64 / arm64)

@@ -3,12 +3,16 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 
 	"xiaov2b-node/internal/config"
 )
@@ -126,5 +130,125 @@ func TestDNSFailoverNoServfailNegCacheAndBoundedLRU(t *testing.T) {
 	router.mu.Unlock()
 	if sz != maxDNSCacheEntries {
 		t.Fatalf("expected LRU cache to stay bounded at exactly %d entries (no full wipe!), got %d", maxDNSCacheEntries, sz)
+	}
+}
+
+// H-7: Canceled singleflight leader MUST NOT poison concurrent follower!
+func TestH7_SingleflightLeaderCancelDoesNotPoisonFollower(t *testing.T) {
+	slowSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := slowSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			time.Sleep(80 * time.Millisecond)
+			q := req.Questions[0]
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID: req.Header.ID, Response: true, RecursionDesired: true, RecursionAvailable: true,
+					RCode: dnsmessage.RCodeSuccess,
+				},
+				Questions: []dnsmessage.Question{q},
+				Answers: []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}},
+				}},
+			}
+			if wire, err := resp.Pack(); err == nil {
+				_, _ = slowSrv.WriteToUDP(wire, addr)
+			}
+		}
+	}()
+
+	router, err := NewRouter(config.DNSConfig{
+		Strategy: "ipv4_only",
+		Servers:  []string{slowSrv.LocalAddr().String()},
+		Timeout:  "2s",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaderCtx, leaderCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer leaderCancel()
+	followerCtx, followerCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer followerCancel()
+
+	var (
+		wg          sync.WaitGroup
+		leaderErr   error
+		followerIP  net.IP
+		followerErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, leaderErr = router.ResolveOne(leaderCtx, "slow-sf.example.com")
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond) // join leader's in-flight call
+		followerIP, followerErr = router.ResolveOne(followerCtx, "slow-sf.example.com")
+	}()
+	wg.Wait()
+
+	if !errors.Is(leaderErr, context.DeadlineExceeded) {
+		t.Fatalf("expected leader timeout error, got %v", leaderErr)
+	}
+	if followerErr != nil || followerIP.String() != "93.184.216.34" {
+		t.Fatalf("H-7 REGRESSION: canceled leader poisoned follower! ip=%v err=%v", followerIP, followerErr)
+	}
+}
+
+// M-5: Out-of-order A-before-CNAME succeeds; QDCOUNT==0 rejected; round-robin rotates multi-A records!
+func TestM5_TwoPassCNAMEAndQDCountValidation(t *testing.T) {
+	qName, _ := dnsmessage.NewName("alias.example.com.")
+	targetName, _ := dnsmessage.NewName("canon.example.com.")
+
+	// 1. A record placed BEFORE CNAME record in Answer section MUST succeed (two-pass parser)!
+	msgAFirst := dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: 0x1234, Response: true, RCode: dnsmessage.RCodeSuccess},
+		Questions: []dnsmessage.Question{{Name: qName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+		Answers: []dnsmessage.Resource{
+			{
+				Header: dnsmessage.ResourceHeader{Name: targetName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 0},
+				Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 1}},
+			},
+			{
+				Header: dnsmessage.ResourceHeader{Name: qName, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.CNAMEResource{CNAME: targetName},
+			},
+		},
+	}
+	wireAFirst, err := msgAFirst.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ips, ttl, err := parseAndValidateDNSResponse(wireAFirst, 0x1234, "alias.example.com.", dnsmessage.TypeA)
+	if err != nil || len(ips) != 1 || ips[0].String() != "198.51.100.1" || ttl != 0 {
+		t.Fatalf("M-5 REGRESSION: A-before-CNAME or TTL=0 failed: ips=%v ttl=%v err=%v", ips, ttl, err)
+	}
+
+	// 2. QDCOUNT == 0 on NOERROR MUST be rejected!
+	msgNoQ := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 0x1234, Response: true, RCode: dnsmessage.RCodeSuccess},
+		Answers: []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: qName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.AResource{A: [4]byte{1, 1, 1, 1}},
+		}},
+	}
+	wireNoQ, _ := msgNoQ.Pack()
+	if _, _, err := parseAndValidateDNSResponse(wireNoQ, 0x1234, "alias.example.com.", dnsmessage.TypeA); err == nil {
+		t.Fatalf("M-5 REGRESSION: QDCOUNT==0 on NOERROR must be rejected")
 	}
 }

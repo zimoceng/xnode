@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,8 +41,10 @@ type Server struct {
 	listenSummary string
 	streams       map[hyserver.HyStream]string // active stream -> user UUID
 	quicSessions  map[string]int               // user UUID -> active QUIC sessions
+	totalQUIC     int                          // total active QUIC sessions across all users (H-12)
 	cancel        context.CancelFunc
 	ctx           context.Context
+	wg            sync.WaitGroup
 }
 
 func New(deps protocol.Deps) *Server {
@@ -160,7 +164,7 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 		Outbound:              s,
 		TrafficLogger:         s,
 		RequestHook:           &hy2Hook{s: s},
-		MasqHandler:           http.NotFoundHandler(),
+		MasqHandler:           buildMasqHandler(s.deps.NodeConfig.FallbackAddr),
 	})
 	if err != nil {
 		cancel()
@@ -177,10 +181,50 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 	s.listenSummary = fmt.Sprintf("%s:%d/UDP (Hysteria2/%s)", hostDisp, port, obfsDesc)
 	s.mu.Unlock()
 
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
+		defer protocol.RecoverConn(s.deps.Logger, "hysteria2-serve")
 		_ = srv.Serve()
 	}()
 	return nil
+}
+
+func buildMasqHandler(fallbackAddr string) http.Handler {
+	fb := strings.TrimSpace(fallbackAddr)
+	if fb == "" || strings.EqualFold(fb, "builtin") {
+		return http.NotFoundHandler()
+	}
+	var targetURL *url.URL
+	if strings.HasPrefix(strings.ToLower(fb), "http://") || strings.HasPrefix(strings.ToLower(fb), "https://") {
+		u, err := url.Parse(fb)
+		if err != nil || u.Host == "" {
+			return http.NotFoundHandler()
+		}
+		targetURL = u
+	} else {
+		host, port, err := net.SplitHostPort(fb)
+		if err != nil || host == "" || port == "" {
+			return http.NotFoundHandler()
+		}
+		scheme := "http"
+		if port == "443" {
+			scheme = "https"
+		}
+		targetURL = &url.URL{Scheme: scheme, Host: net.JoinHostPort(host, port)}
+	}
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	rp.Transport = &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, _ error) {
+		http.NotFound(w, r)
+	}
+	return rp
 }
 
 // UpdateUsers evicts active QUIC streams belonging to users removed from Limiter.
@@ -223,25 +267,49 @@ func (s *Server) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	var err error
 	if srv != nil {
-		return srv.Close()
+		err = srv.Close()
 	}
-	return nil
+	s.wg.Wait()
+	return err
+}
+
+func (s *Server) maxGlobalQUICSessions() int {
+	if s.deps.Limiter != nil {
+		if mc := s.deps.Limiter.MaxConns(); mc > 0 {
+			return mc
+		}
+	}
+	return 4096
 }
 
 // --- hyserver.Authenticator ---
 
-func (s *Server) Authenticate(_ net.Addr, auth string, _ uint64) (bool, string) {
+// Authenticate atomically checks user status, cluster device_limit (by client addr),
+// and reserves per-user + global QUIC session slots to eliminate TOCTOU burst bypasses (H-12).
+func (s *Server) Authenticate(addr net.Addr, auth string, _ uint64) (ok bool, authID string) {
+	defer protocol.RecoverConn(s.deps.Logger, "hysteria2-auth")
 	uuid := strings.TrimSpace(auth)
 	if uuid == "" || !s.deps.Limiter.IsActive(uuid) {
 		return false, ""
 	}
-	s.mu.RLock()
-	activeSess := s.quicSessions[uuid]
-	s.mu.RUnlock()
-	if activeSess >= maxQUICSessionsPerUser {
+	clientIP := ""
+	if addr != nil {
+		clientIP = addr.String()
+	}
+	if err := s.deps.Limiter.CheckDeviceLimit(uuid, clientIP); err != nil {
 		return false, ""
 	}
+	maxGlobal := s.maxGlobalQUICSessions()
+	s.mu.Lock()
+	if s.totalQUIC >= maxGlobal || s.quicSessions[uuid] >= maxQUICSessionsPerUser {
+		s.mu.Unlock()
+		return false, ""
+	}
+	s.quicSessions[uuid]++
+	s.totalQUIC++
+	s.mu.Unlock()
 	return true, uuid
 }
 
@@ -254,16 +322,19 @@ func (s *Server) LogTraffic(id string, _, _ uint64) bool {
 }
 
 func (s *Server) LogOnlineState(id string, online bool) {
+	if online {
+		// Session slot was already atomically reserved in Authenticate (H-12).
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if online {
-		s.quicSessions[id]++
+	if cur := s.quicSessions[id]; cur <= 1 {
+		delete(s.quicSessions, id)
 	} else {
-		if cur := s.quicSessions[id]; cur <= 1 {
-			delete(s.quicSessions, id)
-		} else {
-			s.quicSessions[id] = cur - 1
-		}
+		s.quicSessions[id] = cur - 1
+	}
+	if s.totalQUIC > 0 {
+		s.totalQUIC--
 	}
 }
 
@@ -293,11 +364,13 @@ func (h *hy2Hook) Check(_ bool, _ string) bool {
 	return h.s.deps.Dialer.BlockBT || h.s.deps.Dialer.Sniff
 }
 
-func (h *hy2Hook) TCP(stream hyserver.HyStream, reqAddr *string) ([]byte, error) {
+func (h *hy2Hook) TCP(stream hyserver.HyStream, reqAddr *string) (first []byte, retErr error) {
+	defer protocol.RecoverConn(h.s.deps.Logger, "hysteria2-hook-tcp")
 	// Bounded multi-chunk reassembly defeats 1-byte TCP splits and PQ TLS ClientHellos while
 	// keeping server-speaks-first protocols (SSH/SMTP) responsive via short 250ms timeout.
 	_ = stream.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-	first, err := audit.ReadSniffBuffer(stream)
+	var err error
+	first, err = audit.ReadSniffBuffer(stream)
 	_ = stream.SetReadDeadline(time.Time{})
 	if len(first) == 0 {
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -322,6 +395,7 @@ func (h *hy2Hook) TCP(stream hyserver.HyStream, reqAddr *string) ([]byte, error)
 }
 
 func (h *hy2Hook) UDP(packets [][]byte, _ *string) (bool, error) {
+	defer protocol.RecoverConn(h.s.deps.Logger, "hysteria2-hook-udp")
 	if h.s.deps.Dialer.BlockBT {
 		for _, p := range packets {
 			if audit.IsPlaintextBT(p) {
@@ -368,7 +442,8 @@ func (c *hyPreDialCloser) Close() error {
 	return nil
 }
 
-func (s *Server) TCP(info *hyserver.RequestInfo, reqAddr string) (net.Conn, error) {
+func (s *Server) TCP(info *hyserver.RequestInfo, reqAddr string) (conn net.Conn, retErr error) {
+	defer protocol.RecoverConn(s.deps.Logger, "hysteria2-tcp")
 	if info == nil {
 		return nil, errors.New("unauthorized")
 	}
@@ -421,7 +496,8 @@ func (s *Server) TCP(info *hyserver.RequestInfo, reqAddr string) (net.Conn, erro
 	}, nil
 }
 
-func (s *Server) UDP(info *hyserver.RequestInfo, reqAddr string) (hyserver.UDPConn, error) {
+func (s *Server) UDP(info *hyserver.RequestInfo, reqAddr string) (uconn hyserver.UDPConn, retErr error) {
+	defer protocol.RecoverConn(s.deps.Logger, "hysteria2-udp")
 	if info == nil {
 		return nil, errors.New("unauthorized")
 	}

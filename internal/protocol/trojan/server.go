@@ -194,9 +194,11 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 
 	// Fast-path single Read: any non-hex byte in the first 56 bytes (e.g. HTTP "GET /", "POST ", "PRI *")
 	// triggers immediate (<1ms) fallback without waiting 10s for 58 bytes and without bufio.Reader error poisoning!
+	// Check total >= hashHexLen+2 BEFORE rerr != nil so coalesced (n>0, io.EOF) never leaks user password hashes (CR-5)!
 	_ = tlsConn.SetDeadline(time.Now().Add(hsTimeout))
 	var initBuf [4096]byte
 	total := 0
+	eofAfterInit := false
 	for total < hashHexLen+2 {
 		n, rerr := tlsConn.Read(initBuf[total:])
 		if n > 0 {
@@ -221,6 +223,12 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 				return
 			}
 		}
+		if total >= hashHexLen+2 {
+			if errors.Is(rerr, io.EOF) {
+				eofAfterInit = true
+			}
+			break
+		}
 		if rerr != nil {
 			if total > 0 && s.deps.NodeConfig.FallbackAddr != "" {
 				s.serveFallback(ctx, tlsConn, initBuf[:total])
@@ -239,9 +247,13 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	}
 
 	// Valid Trojan user -> parse CMD + Socks5Addr + CRLF from clean non-poisoned reader
-	var bodyReader io.Reader = tlsConn
-	if total > hashHexLen+2 {
+	var bodyReader io.Reader
+	if eofAfterInit {
+		bodyReader = bytes.NewReader(initBuf[hashHexLen+2 : total])
+	} else if total > hashHexLen+2 {
 		bodyReader = io.MultiReader(bytes.NewReader(initBuf[hashHexLen+2:total]), tlsConn)
+	} else {
+		bodyReader = tlsConn
 	}
 	br := bufio.NewReaderSize(bodyReader, 8192)
 	cmdByte, err := br.ReadByte()
@@ -328,8 +340,14 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 				return
 			}
 			pLen := int(binary.BigEndian.Uint16(hdr[:2]))
+			if pLen == 0 {
+				continue
+			}
 			payload := make([]byte, pLen)
 			if _, err := io.ReadFull(br, payload); err != nil {
+				return
+			}
+			if err := handle.RecordUpload(ctx, pLen); err != nil {
 				return
 			}
 			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
@@ -338,9 +356,6 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 			dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, addr.Host)
 			if err != nil {
 				continue
-			}
-			if err := handle.RecordUpload(ctx, pLen); err != nil {
-				return
 			}
 			_ = udpConn.SetWriteDeadline(time.Now().Add(idle))
 			_, _ = udpConn.WriteToUDP(payload, &net.UDPAddr{IP: dstIP, Port: addr.Port})

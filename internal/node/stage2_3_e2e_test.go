@@ -37,6 +37,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/reality"
+	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/http2"
 
 	"xiaov2b-node/internal/audit"
@@ -373,8 +374,9 @@ func TestStage2_AnyTLS_V2_TCP_UoT_Fallback_Eviction(t *testing.T) {
 	}
 
 	// 4. Stream 2: Spec-compliant UDP-over-TCP v2 (sp.v2.udp-over-tcp.arpa, isConnect=0)
-	// Header: [isConnect=0] [Initial Destination: UoT v2 0x00 IPv4 0.0.0.0:0]
-	// Packet: [UoT v2 ATYP 0x00=IPv4][IP][Port][len:2][payload]
+	// Per official SagerNet/sing/common/uot/{protocol,conn}.go (CR-1):
+	//   - Stream Header: [isConnect=0] [Initial Destination: RFC 1928 Socks5 ATYP 0x01=IPv4 0.0.0.0:0]
+	//   - Per-Packet:    [UoT v2 AddrParser ATYP 0x00=IPv4][IP][Port][len:2][payload]
 	uotHost := "sp.v2.udp-over-tcp.arpa"
 	var uotInit bytes.Buffer
 	uotInit.WriteByte(0x03) // RFC 1928 Domain for outer AnyTLS target
@@ -382,11 +384,11 @@ func TestStage2_AnyTLS_V2_TCP_UoT_Fallback_Eviction(t *testing.T) {
 	uotInit.WriteString(uotHost)
 	uotInit.Write([]byte{0x00, 0x00}) // port 0
 	uotInit.WriteByte(0x00)           // isConnect=0
-	// Mandatory initial Destination in UoT v2 header (ATYP=0x00 IPv4 0.0.0.0:0)
-	uotInit.Write([]byte{0x00, 0, 0, 0, 0, 0, 0})
+	// Mandatory initial Destination in UoT v2 stream header uses RFC 1928 ATYP=0x01 IPv4 0.0.0.0:0 (CR-1)!
+	uotInit.Write([]byte{0x01, 0, 0, 0, 0, 0, 0})
 	// First UDP packet: [UoT v2 ATYP 0x00][IPv4][Port][len:2][payload]
 	udpMsg := []byte("anytls-uot-v2-udp-ok")
-	uotInit.WriteByte(0x00) // UoT v2 IPv4 = 0x00 (NOT 0x01!)
+	uotInit.WriteByte(0x00) // UoT v2 per-packet IPv4 = 0x00 (NOT 0x01!)
 	uotInit.Write(echoUDP.IP.To4())
 	uotInit.WriteByte(byte(echoUDP.Port >> 8))
 	uotInit.WriteByte(byte(echoUDP.Port))
@@ -1086,8 +1088,62 @@ func TestStage3_SOCKS5Chain_SNISniff_PanelRoutesMerge(t *testing.T) {
 		"base_config": map[string]int{"pull_interval": 60, "push_interval": 60},
 	}, []panel.User{{ID: 401, UUID: uuidA}})
 
+	// Start local test UDP DNS responder so Fail-Closed SOCKS5 SSRF pre-check (H-9) resolves
+	// api.chain-unlock.test -> public IP 93.184.216.34, evil-ssrf.chain-unlock.test -> 10.0.0.1,
+	// and returns NXDOMAIN for unknown domains!
+	mockDNSConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockDNSConn.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, raddr, rErr := mockDNSConn.ReadFrom(buf)
+			if rErr != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if uErr := req.Unpack(buf[:n]); uErr != nil || len(req.Questions) == 0 {
+				continue
+			}
+			q := req.Questions[0]
+			qName := strings.ToLower(q.Name.String())
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:                 req.Header.ID,
+					Response:           true,
+					RecursionDesired:   req.Header.RecursionDesired,
+					RecursionAvailable: true,
+					RCode:              dnsmessage.RCodeSuccess,
+				},
+				Questions: []dnsmessage.Question{q},
+			}
+			switch qName {
+			case "api.chain-unlock.test.":
+				resp.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}},
+				}}
+			case "evil-ssrf.chain-unlock.test.":
+				resp.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{10, 0, 0, 1}},
+				}}
+			default:
+				resp.Header.RCode = dnsmessage.RCodeNameError
+			}
+			if wire, pErr := resp.Pack(); pErr == nil {
+				_, _ = mockDNSConn.WriteTo(wire, raddr)
+			}
+		}
+	}()
+
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	dnsRouter, _ := dns.NewRouter(config.DNSConfig{Strategy: "ipv4_only"}, logger)
+	dnsRouter, _ := dns.NewRouter(config.DNSConfig{
+		Strategy: "ipv4_only",
+		Servers:  []string{mockDNSConn.LocalAddr().String()},
+	}, logger)
 	globalAudit, _ := audit.NewDomainMatcher([]audit.RuleSpec{
 		{GroupID: 1, Name: "global-audit", Suffixes: []string{"global-blocked.test"}},
 	}, logger)
@@ -1168,6 +1224,23 @@ func TestStage3_SOCKS5Chain_SNISniff_PanelRoutesMerge(t *testing.T) {
 	if got := chainDialed.Load(); got != "api.chain-unlock.test:"+strconv.Itoa(echoTCP.Port) {
 		t.Fatalf("expected SOCKS5 chain to receive domain, got %v", got)
 	}
+
+	// 1b. H-9 Fail-Closed: private-resolving AND unresolvable chain domains MUST be blocked BEFORE dialing SOCKS5!
+	cSSRFChain := dialTrojanDomain("evil-ssrf.chain-unlock.test", echoTCP.Port)
+	_, _ = cSSRFChain.Write([]byte("should-drop"))
+	_ = cSSRFChain.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := cSSRFChain.Read(rb); err == nil && n > 0 {
+		t.Fatalf("expected private-resolving SOCKS5 chain domain to be blocked, got %d bytes", n)
+	}
+	_ = cSSRFChain.Close()
+
+	cNXChain := dialTrojanDomain("nxdomain.chain-unlock.test", echoTCP.Port)
+	_, _ = cNXChain.Write([]byte("should-drop"))
+	_ = cNXChain.SetReadDeadline(time.Now().Add(time.Second))
+	if n, err := cNXChain.Read(rb); err == nil && n > 0 {
+		t.Fatalf("expected unresolvable SOCKS5 chain domain to be blocked Fail-Closed (H-9), got %d bytes", n)
+	}
+	_ = cNXChain.Close()
 
 	// 2. Global audit rule MUST STILL block (panel routes merged, NOT overwritten)!
 	cGlobal := dialTrojanDomain("sub.global-blocked.test", echoTCP.Port)

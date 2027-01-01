@@ -328,15 +328,16 @@ func ServeFallback(ctx context.Context, fallbackAddr string, clientConn net.Conn
 		}
 		if isH2 {
 			h2s := &http2.Server{
-				IdleTimeout: 5 * time.Second,
+				IdleTimeout:          5 * time.Second,
+				MaxConcurrentStreams: 8,
 			}
 			h2s.ServeConn(replay, &http2.ServeConnOpts{
 				Handler: http.NotFoundHandler(),
 			})
 			return
 		}
-		// Standards-compliant HTTP/1.1 parsing via net/http (validates method/headers, honors HEAD, emits Date).
-		req, err := http.ReadRequest(bufio.NewReaderSize(replay, 4096))
+		// Standards-compliant HTTP/1.1 parsing bounded strictly to 16 KiB to prevent unauthenticated header OOM (CR-2).
+		req, err := http.ReadRequest(bufio.NewReaderSize(io.LimitReader(replay, 16*1024), 4096))
 		dateHdr := time.Now().UTC().Format(http.TimeFormat)
 		if err != nil {
 			resp := fmt.Sprintf(
@@ -369,11 +370,14 @@ func ServeFallback(ctx context.Context, fallbackAddr string, clientConn net.Conn
 	}
 	defer fbConn.Close()
 
-	// Hard overall cap on unauthenticated fallback tunnels to prevent slowloris FD exhaustion.
-	maxTimer := time.AfterFunc(fallbackMaxDuration, func() {
+	// Hard overall cap + immediate shutdown cancellation on external fallback tunnels (H-13).
+	closeBoth := func() {
 		_ = clientConn.Close()
 		_ = fbConn.Close()
-	})
+	}
+	stopCtxCancel := context.AfterFunc(ctx, closeBoth)
+	defer stopCtxCancel()
+	maxTimer := time.AfterFunc(fallbackMaxDuration, closeBoth)
 	defer maxTimer.Stop()
 
 	copyIdle := func(dst net.Conn, src io.Reader, srcDeadlineConn net.Conn) {

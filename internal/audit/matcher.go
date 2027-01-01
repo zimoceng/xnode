@@ -301,8 +301,8 @@ func loadRuleFile(
 				addKeyword(strings.Trim(strings.TrimSpace(val), `"'`), gid)
 				continue
 			case "DOMAIN-REGEX":
-				// Preserve regex quantifiers like {3,5} while stripping outer quotes if present.
-				val := strings.Trim(strings.TrimSpace(rest), `"'`)
+				// Preserve regex quantifiers like {3,5} while stripping trailing Clash policy (,REJECT / ,BLOCK / etc.) (M-6).
+				val := StripClashRegexPolicy(rest)
 				if err := addRegex(val, gid); err != nil {
 					return fmt.Errorf("%s:%d: %w", path, lineNo, err)
 				}
@@ -336,6 +336,23 @@ func loadRuleFile(
 		}
 	}
 	return sc.Err()
+}
+
+// StripClashRegexPolicy strips trailing Clash action/option suffixes (e.g. ",REJECT", ",BLOCK",
+// ",DIRECT", ",PROXY", ",NO-RESOLVE") from a DOMAIN-REGEX value without corrupting regex quantifiers
+// such as "{3,5}" (M-6).
+func StripClashRegexPolicy(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.LastIndexByte(s, ','); idx > 0 {
+		tail := strings.Trim(strings.TrimSpace(s[idx+1:]), `"'`)
+		if tail != "" && !strings.ContainsAny(tail, "{}[]()\\^$.*+?|") {
+			switch strings.ToUpper(tail) {
+			case "REJECT", "BLOCK", "DIRECT", "PROXY", "DROP", "NO-RESOLVE":
+				return strings.Trim(strings.TrimSpace(s[:idx]), `"'`)
+			}
+		}
+	}
+	return strings.Trim(s, `"'`)
 }
 
 func normalizeDomain(d string) string {

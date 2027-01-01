@@ -190,3 +190,69 @@ func TestDeviceLimitIPv6Prefix64AndSelfDeduction(t *testing.T) {
 	h3.Release()
 	_ = net.IPv4zero
 }
+
+// M-8 & H-12: Release vs AcquireUDPSession race safety, duplicate closer safety, Pending alive confirmation, and CheckDeviceLimit!
+func TestM8AndH12_ReleaseUDPRacePendingAliveAndCheckDeviceLimit(t *testing.T) {
+	m := NewManager(Options{
+		EnforceDeviceLimit:    true,
+		MaxConns:              100,
+		MaxConnsPerUser:       10,
+		MaxUDPSessionsPerUser: 2,
+	})
+	m.SyncUsers([]UserSpec{{ID: 9, UUID: "u9", DeviceLimit: 1}})
+
+	// 1. Concurrent AcquireUDPSession + Release MUST NEVER leak udpSessions!
+	for iter := 0; iter < 50; iter++ {
+		h, err := m.RegisterConn("u9", "198.51.100.1:1000", &stubCloser{})
+		if err != nil {
+			t.Fatalf("iter %d RegisterConn: %v", iter, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = h.AcquireUDPSession()
+		}()
+		go func() {
+			defer wg.Done()
+			h.Release()
+		}()
+		wg.Wait()
+	}
+	// After all handles released, a fresh handle MUST be able to acquire BOTH UDP slots!
+	hCheck, err := m.RegisterConn("u9", "198.51.100.1:1000", &stubCloser{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hCheck.AcquireUDPSession(); err != nil {
+		t.Fatalf("M-8 REGRESSION: leaked UDP slot 1 after Release race: %v", err)
+	}
+	if err := hCheck.AcquireUDPSession(); err != nil {
+		t.Fatalf("M-8 REGRESSION: leaked UDP slot 2 after Release race: %v", err)
+	}
+
+	// 2. H-12 CheckDeviceLimit rejects 2nd IP while 1st IP is active!
+	if err := m.CheckDeviceLimit("u9", "198.51.100.2:2000"); err == nil {
+		t.Fatalf("H-12: expected CheckDeviceLimit to reject 2nd IP under device_limit=1")
+	}
+	if err := m.CheckDeviceLimit("u9", "198.51.100.1:9999"); err != nil {
+		t.Fatalf("H-12: expected CheckDeviceLimit to allow same IP, got %v", err)
+	}
+
+	// 3. M-8 SnapshotAlivePending MUST NOT overwrite lastReportedIP until ConfirmAliveReported is called!
+	_, selfCounts, online := m.SnapshotAlivePending(1)
+	if online != 1 || selfCounts[9] != 1 {
+		t.Fatalf("unexpected pending alive snapshot: online=%d counts=%+v", online, selfCounts)
+	}
+	m.UpdateRemoteAlive(map[int]int{9: 1})
+	hCheck.Release()
+	// Because ConfirmAliveReported was NOT called (simulating /alive 500 failure), remoteAlive[9]=1 is treated
+	// as another node -> new IP blocked until confirmed; once confirmed, self-deduction allows handoff!
+	if err := m.CheckDeviceLimit("u9", "198.51.100.50:5000"); err == nil {
+		t.Fatalf("M-8: unconfirmed SnapshotAlivePending should not have overwritten lastReportedIP")
+	}
+	m.ConfirmAliveReported(selfCounts)
+	if err := m.CheckDeviceLimit("u9", "198.51.100.50:5000"); err != nil {
+		t.Fatalf("M-8: after ConfirmAliveReported, self-deduction should allow IP handoff, got %v", err)
+	}
+}

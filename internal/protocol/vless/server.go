@@ -133,16 +133,18 @@ func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp, d
 	}
 
 	// ServerNames: local override if non-empty, else panel server_name (comma-separated), else dest host.
+	// Cap to 16 entries so panel cannot trigger goroutine storms in DetectPostHandshakeRecordsLens (CR-4).
+	const maxRealityServerNames = 16
 	serverNames := make(map[string]bool)
 	if local != nil && len(local.ServerNames) > 0 {
 		for _, sn := range local.ServerNames {
-			if sn = strings.TrimSpace(sn); sn != "" {
+			if sn = strings.TrimSpace(sn); sn != "" && len(serverNames) < maxRealityServerNames {
 				serverNames[sn] = true
 			}
 		}
 	} else if ts != nil {
 		for _, sn := range strings.Split(string(ts.ServerName), ",") {
-			if sn = strings.TrimSpace(sn); sn != "" {
+			if sn = strings.TrimSpace(sn); sn != "" && len(serverNames) < maxRealityServerNames {
 				serverNames[sn] = true
 			}
 		}
@@ -213,8 +215,25 @@ func buildRealityConfig(local *config.RealityConfig, pc *panel.NodeConfigResp, d
 		maxTimeDiff = time.Duration(int(ts.MaxTimeDiff)) * time.Millisecond
 	}
 
-	// SSRF defense for panel-supplied REALITY dest: unless configured explicitly in local config.yml,
-	// resolve and validate against Bogon/Private IPFilter before connecting.
+	// SSRF defense for panel-supplied REALITY dest (CR-4):
+	// 1. Validate dest eagerly BEFORE returning rc so reality.DetectPostHandshakeRecordsLens(rc)
+	//    (which bypasses rc.DialContext and calls net.Dial directly) can NEVER probe internal/metadata hosts!
+	// 2. Also validate on every runtime DialContext call in case DNS changes.
+	if !destFromLocal && dialer != nil && dialer.IPFilter != nil && dialer.IPFilter.BlockPrivate {
+		h, p, splitErr := net.SplitHostPort(dest)
+		if splitErr != nil {
+			return nil, fmt.Errorf("invalid panel reality dest %q: %w", dest, splitErr)
+		}
+		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 5*time.Second)
+		checkedIP, ipErr := dialer.ResolveAndCheckIP(checkCtx, h)
+		cancelCheck()
+		if ipErr != nil {
+			return nil, fmt.Errorf("blocked panel reality dest %q: %w", h, ipErr)
+		}
+		// Pin validated IP in dest so DetectPostHandshakeRecordsLens cannot re-resolve to a private IP (DNS rebinding)!
+		dest = net.JoinHostPort(checkedIP.String(), p)
+	}
+
 	rawDialer := &net.Dialer{Timeout: 10 * time.Second}
 	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
 		if !destFromLocal && dialer != nil && dialer.IPFilter != nil && dialer.IPFilter.BlockPrivate {
@@ -468,22 +487,70 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 		}
 		guard := &realityGuardConn{Conn: raw, idle: hsTimeout}
 		guard.active.Store(true)
-		// Cap maximum duration of unauthenticated REALITY fallback mirroring to Dest.
-		maxFallbackTimer := time.AfterFunc(2*time.Minute, func() {
+
+		// Track any fallback dest connection dialed by reality.Server so maxFallbackTimer closes BOTH
+		// raw and dest even if the prober sent FIN and dest hung (M-9)!
+		var (
+			fbMu    sync.Mutex
+			fbConns []net.Conn
+			fbDone  bool
+		)
+		baseDial := rcCfg.DialContext
+		rcCopy := &reality.Config{
+			Show:                   rcCfg.Show,
+			SessionTicketsDisabled: rcCfg.SessionTicketsDisabled,
+			Type:                   rcCfg.Type,
+			Dest:                   rcCfg.Dest,
+			Xver:                   rcCfg.Xver,
+			ServerNames:            rcCfg.ServerNames,
+			PrivateKey:             rcCfg.PrivateKey,
+			MinClientVer:           rcCfg.MinClientVer,
+			MaxClientVer:           rcCfg.MaxClientVer,
+			MaxTimeDiff:            rcCfg.MaxTimeDiff,
+			ShortIds:               rcCfg.ShortIds,
+			DialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
+				c, err := baseDial(dctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				fbMu.Lock()
+				if fbDone {
+					fbMu.Unlock()
+					_ = c.Close()
+					return nil, net.ErrClosed
+				}
+				fbConns = append(fbConns, c)
+				fbMu.Unlock()
+				return c, nil
+			},
+		}
+		closeFallback := func() {
+			fbMu.Lock()
+			fbDone = true
+			conns := fbConns
+			fbConns = nil
+			fbMu.Unlock()
 			if guard.active.Load() {
 				_ = raw.Close()
+				for _, c := range conns {
+					_ = c.Close()
+				}
 			}
-		})
+		}
+
+		maxFallbackTimer := time.AfterFunc(2*time.Minute, closeFallback)
+		stopCtxCancel := context.AfterFunc(ctx, closeFallback)
 		hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
-		rc, err := reality.Server(hsCtx, guard, rcCfg)
+		rc, err := reality.Server(hsCtx, guard, rcCopy)
 		cancel()
+		stopCtxCancel()
+		maxFallbackTimer.Stop()
 		if err != nil {
-			maxFallbackTimer.Stop()
+			closeFallback()
 			// Unauthorized probers are transparently mirrored to dest by reality.Server().
 			return
 		}
 		guard.disable()
-		maxFallbackTimer.Stop()
 		conn = rc
 	} else if s.mode == "tls" {
 		_ = raw.SetDeadline(time.Now().Add(hsTimeout))
@@ -498,9 +565,11 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	}
 
 	// Single-Read fast probe detection: eliminates 10s Peek(18) timing cliff and bufio.Reader timeout poisoning!
+	// Check total >= 18 BEFORE rerr != nil so coalesced (n>0, io.EOF) never leaks user UUIDs to fallback (CR-5)!
 	_ = conn.SetDeadline(time.Now().Add(hsTimeout))
 	var initBuf [4096]byte
 	total := 0
+	eofAfterInit := false
 	for total < 18 {
 		n, rerr := conn.Read(initBuf[total:])
 		if n > 0 {
@@ -512,6 +581,12 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 				}
 				return
 			}
+		}
+		if total >= 18 {
+			if errors.Is(rerr, io.EOF) {
+				eofAfterInit = true
+			}
+			break
 		}
 		if rerr != nil {
 			if total > 0 && s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
@@ -535,9 +610,13 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	}
 
 	addonsLen := int(initBuf[17])
-	var bodyReader io.Reader = conn
-	if total > 18 {
+	var bodyReader io.Reader
+	if eofAfterInit {
+		bodyReader = bytes.NewReader(initBuf[18:total])
+	} else if total > 18 {
 		bodyReader = io.MultiReader(bytes.NewReader(initBuf[18:total]), conn)
+	} else {
+		bodyReader = conn
 	}
 	br := bufio.NewReaderSize(bodyReader, 8192)
 
@@ -606,7 +685,7 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 		defer handle.ReleaseUDPSession()
 		var stream net.Conn
 		if useVision {
-			stream = newVisionStreamConn(conn, br, id16)
+			stream = newVisionStreamConn(ctx, conn, br, id16, handle)
 		} else {
 			stream = &vlessStdConn{Conn: conn, br: br}
 		}
@@ -615,7 +694,7 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 	case vlessCmdMux:
 		var stream net.Conn
 		if useVision {
-			stream = newVisionStreamConn(conn, br, id16)
+			stream = newVisionStreamConn(ctx, conn, br, id16, handle)
 		} else {
 			stream = &vlessStdConn{Conn: conn, br: br}
 		}
@@ -628,6 +707,9 @@ func (s *Server) serveTLSFallback(ctx context.Context, clientConn net.Conn, init
 }
 
 func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string, dstPort int, handle *limiter.UserHandle) {
+	if dstPort <= 0 || dstPort > 65535 {
+		return
+	}
 	dstIP, err := s.deps.Dialer.ResolveAndCheckIP(ctx, dstHost)
 	if err != nil {
 		return

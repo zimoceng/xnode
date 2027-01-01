@@ -156,6 +156,49 @@ detect_gomemlimit() {
   fi
 }
 
+# Extract tag_name or release asset ID resiliently on both pretty and minified JSON (M-4)
+extract_json_tag() {
+  printf '%s' "$1" | tr ',{}' '\n' | awk -F'"' '/"tag_name"[[:space:]]*:/ {print $4; exit}'
+}
+
+extract_json_asset_id() {
+  local json="$1"
+  local target_name="$2"
+  printf '%s' "$json" | tr ',{}[]' '\n' | awk -v tgt="$target_name" '
+    /"id"[[:space:]]*:/ {
+      sub(/.*"id"[[:space:]]*:[[:space:]]*/, "")
+      gsub(/[^0-9].*/, "")
+      if ($0 ~ /^[0-9]+$/) id = $0
+    }
+    /"name"[[:space:]]*:/ {
+      line = $0
+      sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", line)
+      sub(/".*/, "", line)
+      if (line == tgt && id != "") { print id; exit }
+    }
+  '
+}
+
+is_trusted_local_dir() {
+  local dir="$1"
+  local owner perm
+  if ! owner="$(stat -c '%u' "$dir" 2>/dev/null)"; then
+    return 1
+  fi
+  if ! perm="$(stat -c '%a' "$dir" 2>/dev/null)"; then
+    return 1
+  fi
+  # Refuse local sibling scripts unless directory is owned by root (uid 0) and NOT group/world-writable (H-8)
+  if [[ "$owner" != "0" ]]; then
+    return 1
+  fi
+  local perm_oct=$(( 8#${perm} ))
+  if (( (perm_oct & 0022) != 0 )); then
+    return 1
+  fi
+  return 0
+}
+
 download_from_github() {
   local api_url release_json asset_id sha_asset_id
   if [[ -n "$GH_TOKEN" ]]; then
@@ -169,17 +212,15 @@ download_from_github() {
       -H "Authorization: Bearer ${GH_TOKEN}" \
       -H "Accept: application/vnd.github+json" \
       "$api_url")"
-    RESOLVED_TAG="$(printf '%s' "$release_json" | awk -F'"' '/"tag_name":/ {print $4; exit}')"
-    asset_id="$(printf '%s' "$release_json" | awk -v name="\"name\": \"${ASSET_NAME}\"" '
-      /"id":/ { id=$2; gsub(/,/, "", id) }
-      $0 ~ name { print id; exit }
-    ')"
-    sha_asset_id="$(printf '%s' "$release_json" | awk '
-      /"id":/ { id=$2; gsub(/,/, "", id) }
-      /"name": "sha256sums.txt"/ { print id; exit }
-    ')"
+    RESOLVED_TAG="$(extract_json_tag "$release_json")"
+    if [[ -z "$RESOLVED_TAG" || ! "$RESOLVED_TAG" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+      echo "[ERROR] 无法从 GitHub API 响应解析合法的 Release 标签（got: '${RESOLVED_TAG}'）" >&2
+      exit 1
+    fi
+    asset_id="$(extract_json_asset_id "$release_json" "$ASSET_NAME")"
+    sha_asset_id="$(extract_json_asset_id "$release_json" "sha256sums.txt")"
     if [[ -z "$asset_id" || -z "$sha_asset_id" ]]; then
-      echo "[ERROR] 未在 ${GH_REPO} (${VERSION}) Release 中找到 ${ASSET_NAME} 或 sha256sums.txt（Fail-Closed）" >&2
+      echo "[ERROR] 未在 ${GH_REPO} (${RESOLVED_TAG}) Release 中找到 ${ASSET_NAME} 或 sha256sums.txt（Fail-Closed）" >&2
       exit 1
     fi
     curl -qfsSL --retry 3 --connect-timeout 15 --proto '=https' \
@@ -243,6 +284,7 @@ fi
 install -m 0755 "$TMP_BIN" "${BIN_PATH}.new"
 mv -f "${BIN_PATH}.new" "$BIN_PATH"
 
+HAS_PREV_CLI="false"
 install_cli_panel() {
   local script_dir cli_tmp src_path
   cli_tmp="${TMP_DIR}/xnode.sh"
@@ -252,46 +294,51 @@ install_cli_panel() {
     script_dir="$(cd "$(dirname "$src_path")" 2>/dev/null && pwd || true)"
   fi
 
-  if [[ -n "$script_dir" && -f "${script_dir}/xnode.sh" ]]; then
-    cp "${script_dir}/xnode.sh" "$cli_tmp"
-  elif [[ -n "$GH_TOKEN" && -n "$RESOLVED_TAG" ]]; then
+  if [[ -n "$script_dir" && -f "${script_dir}/xnode.sh" && ! -L "${script_dir}/xnode.sh" ]]; then
+    if is_trusted_local_dir "$script_dir"; then
+      cp "${script_dir}/xnode.sh" "$cli_tmp"
+    else
+      echo "[WARN] 忽略非 root 属主或可写目录 (${script_dir}) 中的本地 xnode.sh，改从 Release 校验下载" >&2
+    fi
+  fi
+
+  if [[ ! -s "$cli_tmp" && -n "$GH_TOKEN" && -n "$RESOLVED_TAG" ]]; then
     local api_url release_json cli_asset_id
     api_url="https://api.github.com/repos/${GH_REPO}/releases/tags/${RESOLVED_TAG}"
     release_json="$(curl -qfsSL --retry 2 --connect-timeout 15 --proto '=https' \
       -H "Authorization: Bearer ${GH_TOKEN}" \
       -H "Accept: application/vnd.github+json" \
       "$api_url")"
-    cli_asset_id="$(printf '%s' "$release_json" | awk '
-      /"id":/ { id=$2; gsub(/,/, "", id) }
-      /"name": "xnode.sh"/ { print id; exit }
-    ')"
-    if [[ -n "$cli_asset_id" ]]; then
-      curl -qfsSL --retry 2 --connect-timeout 15 --proto '=https' \
-        -H "Authorization: Bearer ${GH_TOKEN}" \
-        -H "Accept: application/octet-stream" \
-        -o "$cli_tmp" \
-        "https://api.github.com/repos/${GH_REPO}/releases/assets/${cli_asset_id}"
-      if [[ -s "$TMP_SUMS" ]] && grep -qE '[[:space:]]\*?xnode\.sh$' "$TMP_SUMS"; then
-        verify_sha256_strict "$cli_tmp" "xnode.sh" "$TMP_SUMS"
-      fi
+    cli_asset_id="$(extract_json_asset_id "$release_json" "xnode.sh")"
+    if [[ -z "$cli_asset_id" ]]; then
+      echo "[ERROR] 未在 ${GH_REPO} (${RESOLVED_TAG}) Release 中找到 xnode.sh（Fail-Closed）" >&2
+      exit 1
     fi
-  elif [[ -n "$RESOLVED_TAG" ]]; then
-    # 严格从同一不可变 Release Tag 下载，绝不回退到可变 main 分支！
+    curl -qfsSL --retry 2 --connect-timeout 15 --proto '=https' \
+      -H "Authorization: Bearer ${GH_TOKEN}" \
+      -H "Accept: application/octet-stream" \
+      -o "$cli_tmp" \
+      "https://api.github.com/repos/${GH_REPO}/releases/assets/${cli_asset_id}"
+    verify_sha256_strict "$cli_tmp" "xnode.sh" "$TMP_SUMS"
+  elif [[ ! -s "$cli_tmp" && -n "$RESOLVED_TAG" ]]; then
+    # 严格从同一不可变 Release Tag 下载并无条件 Fail-Closed SHA-256 校验（H-8）
     curl -qfsSL --retry 3 --connect-timeout 15 --proto '=https' \
       -o "$cli_tmp" "https://github.com/${GH_REPO}/releases/download/${RESOLVED_TAG}/xnode.sh"
-    if [[ -s "$TMP_SUMS" ]] && grep -qE '[[:space:]]\*?xnode\.sh$' "$TMP_SUMS"; then
-      verify_sha256_strict "$cli_tmp" "xnode.sh" "$TMP_SUMS"
-    fi
+    verify_sha256_strict "$cli_tmp" "xnode.sh" "$TMP_SUMS"
   fi
 
   if [[ -s "$cli_tmp" ]]; then
     tr -d '\r' < "$cli_tmp" > "${cli_tmp}.lf"
     bash -n "${cli_tmp}.lf"
+    if [[ -f "$CLI_PATH" ]]; then
+      install -m 0755 "$CLI_PATH" "${CLI_PATH}.prev"
+      HAS_PREV_CLI="true"
+    fi
     install -m 0755 "${cli_tmp}.lf" "${CLI_PATH}.new"
     mv -f "${CLI_PATH}.new" "$CLI_PATH"
     echo "已安装终端控制面板命令: ${CLI_PATH}（输入 xnode 即可呼出）"
   else
-    echo "[WARN] 未安装/更新 xnode.sh 控制面板（本地安装模式请手动复制 scripts/xnode.sh）"
+    echo "[WARN] 未安装/更新 xnode.sh 控制面板（本地安装模式请手动复制 scripts/xnode.sh）" >&2
   fi
 }
 
@@ -431,6 +478,11 @@ ReadOnlyPaths=${CONF_DIR}
 [Install]
 WantedBy=multi-user.target
 EOF
+HAS_PREV_UNIT="false"
+if [[ -f "$UNIT_FILE" ]]; then
+  install -m 0644 -o root -g root "$UNIT_FILE" "${UNIT_FILE}.prev"
+  HAS_PREV_UNIT="true"
+fi
 install -m 0644 -o root -g root "${TMP_DIR}/${SERVICE_NAME}.service" "$UNIT_FILE"
 
 systemctl daemon-reload
@@ -469,15 +521,25 @@ else
   fi
 
   if [[ "$restart_ok" != "true" ]]; then
-    echo "[ERROR] 新版本启动失败！正在打印最近日志并尝试自动回滚..." >&2
+    echo "[ERROR] 新版本启动失败！正在打印最近日志并尝试自动回滚（含二进制/控制面板/Systemd单元）..." >&2
     journalctl -u "$SERVICE_NAME" -n 25 --no-pager || true
     if [[ "$HAS_PREV" == "true" && -f "${BIN_PATH}.prev" ]]; then
       mv -f "${BIN_PATH}.prev" "$BIN_PATH"
+    fi
+    if [[ "$HAS_PREV_CLI" == "true" && -f "${CLI_PATH}.prev" ]]; then
+      mv -f "${CLI_PATH}.prev" "$CLI_PATH"
+    fi
+    if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
+      mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
+      systemctl daemon-reload || true
+    fi
+    if [[ "$HAS_PREV" == "true" ]]; then
       systemctl restart "$SERVICE_NAME" || true
-      echo "[WARN] 已自动回滚至上一可用版本 (${BIN_PATH}.prev)" >&2
+      echo "[WARN] 已自动回滚至上一可用版本（二进制/CLI/Unit）" >&2
     fi
     exit 1
   fi
+  rm -f "${CLI_PATH}.prev" "${UNIT_FILE}.prev"
   systemctl status "$SERVICE_NAME" --no-pager -l
 fi
 

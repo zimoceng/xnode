@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -585,18 +586,24 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	if parsedDNS["dns.max_ttl"] > 0 && parsedDNS["dns.min_ttl"] > parsedDNS["dns.max_ttl"] {
 		return fmt.Errorf("dns.min_ttl (%s) cannot exceed dns.max_ttl (%s)", c.DNS.MinTTL, c.DNS.MaxTTL)
 	}
+	for i := range c.DNS.Servers {
+		norm, err := normalizeAndValidateHostPort(c.DNS.Servers[i], "53")
+		if err != nil {
+			return fmt.Errorf("dns.servers[%d] %q invalid: %w", i, c.DNS.Servers[i], err)
+		}
+		c.DNS.Servers[i] = norm
+	}
 	for i := range c.DNS.UnlockRules {
 		r := &c.DNS.UnlockRules[i]
 		r.DNS = strings.TrimSpace(r.DNS)
 		if r.DNS == "" {
 			return fmt.Errorf("dns.unlock_rules[%d].dns is required", i)
 		}
-		if !strings.Contains(r.DNS, ":") {
-			r.DNS += ":53"
-		}
-		if _, _, err := net.SplitHostPort(r.DNS); err != nil {
+		norm, err := normalizeAndValidateHostPort(r.DNS, "53")
+		if err != nil {
 			return fmt.Errorf("dns.unlock_rules[%d].dns %q invalid: %w", i, r.DNS, err)
 		}
+		r.DNS = norm
 		if r.Strategy != "" {
 			r.Strategy = strings.ToLower(strings.TrimSpace(r.Strategy))
 			switch r.Strategy {
@@ -620,7 +627,7 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			return fmt.Errorf("outbounds[%d].type %q unsupported (supported: socks5)", i, o.Type)
 		}
 		o.Address = strings.TrimSpace(o.Address)
-		if _, _, err := net.SplitHostPort(o.Address); err != nil {
+		if _, err := normalizeAndValidateHostPort(o.Address, ""); err != nil {
 			return fmt.Errorf("outbounds[%d].address %q must be host:port: %w", i, o.Address, err)
 		}
 	}
@@ -676,6 +683,17 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		}
 		if n.PortOverride < 0 || n.PortOverride > 65535 {
 			return fmt.Errorf("nodes[%d].port_override %d out of range [0, 65535]", i, n.PortOverride)
+		}
+		if pr := strings.TrimSpace(n.PortRangeOverride); pr != "" {
+			parts := strings.Split(pr, "-")
+			if len(parts) != 2 {
+				return fmt.Errorf("nodes[%d].port_range_override %q must be start-end (e.g. 20000-20010)", i, pr)
+			}
+			sp, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+			ep, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if err1 != nil || err2 != nil || sp < 1 || ep > 65535 || sp > ep {
+				return fmt.Errorf("nodes[%d].port_range_override %q has invalid port bounds", i, pr)
+			}
 		}
 		if n.PullInterval < 0 || n.PushInterval < 0 {
 			return fmt.Errorf("nodes[%d]: pull_interval and push_interval must be >= 0", i)
@@ -754,6 +772,33 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			if n.Reality.MaxTimeDiff < 0 {
 				return fmt.Errorf("nodes[%d].reality.max_time_diff must be >= 0", i)
 			}
+			if d := strings.TrimSpace(n.Reality.Dest); d != "" {
+				if _, err := normalizeAndValidateHostPort(d, ""); err != nil {
+					return fmt.Errorf("nodes[%d].reality.dest %q must be host:port: %w", i, d, err)
+				}
+			}
+			for j, sid := range n.Reality.ShortIDs {
+				sid = strings.TrimSpace(sid)
+				if sid == "" {
+					continue
+				}
+				if len(sid) > 16 || len(sid)%2 != 0 {
+					return fmt.Errorf("nodes[%d].reality.short_ids[%d] %q must be even-length hex <= 16 chars", i, j, sid)
+				}
+				if _, err := hex.DecodeString(sid); err != nil {
+					return fmt.Errorf("nodes[%d].reality.short_ids[%d] %q invalid hex: %w", i, j, sid, err)
+				}
+			}
+		}
+		if fb := strings.TrimSpace(n.FallbackAddr); fb != "" && !strings.EqualFold(fb, "builtin") {
+			lowFB := strings.ToLower(fb)
+			if strings.HasPrefix(lowFB, "http://") || strings.HasPrefix(lowFB, "https://") {
+				if u, err := url.Parse(fb); err != nil || u.Host == "" {
+					return fmt.Errorf("nodes[%d].fallback_addr %q invalid URL", i, fb)
+				}
+			} else if _, err := normalizeAndValidateHostPort(fb, ""); err != nil {
+				return fmt.Errorf("nodes[%d].fallback_addr %q must be 'builtin', host:port, or http(s):// URL: %w", i, fb, err)
+			}
 		}
 		if n.CertMode == "" {
 			n.CertMode = "auto"
@@ -795,9 +840,43 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	return nil
 }
 
-// ParseDurationDefault safely parses a validated duration string.
+// normalizeAndValidateHostPort validates host:port (with numeric port 1..65535), optionally appending
+// defaultPort when no port is present (properly handling bare IPv6 literals like 2606:4700:4700::1111, M-14).
+func normalizeAndValidateHostPort(raw, defaultPort string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("empty address")
+	}
+	if defaultPort != "" {
+		if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
+			s = net.JoinHostPort(ip.String(), defaultPort)
+		} else if _, _, err := net.SplitHostPort(s); err != nil {
+			if !strings.Contains(s, ":") {
+				s = net.JoinHostPort(s, defaultPort)
+			}
+		}
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", errors.New("empty host")
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return "", fmt.Errorf("invalid port %q (must be 1..65535)", portStr)
+	}
+	return s, nil
+}
+
+// ParseDurationDefault safely parses a duration string: empty returns fallback; "0"/"0s" returns 0 (M-3).
 func ParseDurationDefault(s string, fallback time.Duration) time.Duration {
-	if s == "" || s == "0" || s == "0s" {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return fallback
+	}
+	if s == "0" || s == "0s" {
 		return 0
 	}
 	d, err := time.ParseDuration(s)

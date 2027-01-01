@@ -22,11 +22,21 @@ import (
 // Implements 2022-blake3-aes-128-gcm (16B key) and 2022-blake3-aes-256-gcm (32B key).
 
 const (
-	ss2022Context        = "shadowsocks 2022 session subkey"
-	ss2022TypeClientReq  = 0
-	ss2022TypeServerResp = 1
-	ss2022MaxTimeDiffSec = 30
+	ss2022Context         = "shadowsocks 2022 session subkey"
+	ss2022IdentityContext = "shadowsocks 2022 identity subkey"
+	ss2022TypeClientReq   = 0
+	ss2022TypeServerResp  = 1
+	ss2022MaxTimeDiffSec  = 30
 )
+
+func deriveSS2022IdentitySubkey(ipsk, salt []byte, keySize int) []byte {
+	material := make([]byte, len(ipsk)+len(salt))
+	copy(material, ipsk)
+	copy(material[len(ipsk):], salt)
+	subkey := make([]byte, keySize)
+	blake3.DeriveKey(subkey, ss2022IdentityContext, material)
+	return subkey
+}
 
 // DeriveXboardSS2022Key matches Xboard/xiaoV2b server & user PSK derivation from UUID/server_key.
 // Xboard takes the first keySize bytes of the UTF-8 UUID string (padded/truncated or base64-encoded).
@@ -104,25 +114,22 @@ func (s *ss2022MultiServer) UpdateUsers(userSecrets map[string]string) error {
 	return nil
 }
 
-// ClientEncryptRequest builds a SIP022 multi-user TCP request:
-// [clientSalt(keySize)] [EIH(16B = AES-ECB(iPSK, uPSK_hash XOR salt[:16]))] [FixedHeader(11B+16B tag)] [VariableHeader(len+16B tag)]
+// ClientEncryptRequest builds a SIP023 multi-user TCP request:
+// [clientSalt(keySize)] [EIH(16B = AES-ECB(identity_subkey, blake3(uPSK)[:16]))] [FixedHeader(11B+16B tag)] [VariableHeader(len+16B tag)]
 func ss2022ClientBuildRequest(keySize int, ipsk, upsk, payload []byte) ([]byte, []byte, error) {
 	salt := make([]byte, keySize)
 	if _, err := rand.Read(salt); err != nil {
 		return nil, nil, err
 	}
-	// 1. EIH: AES-ECB(iPSK, blake3(uPSK)[:16] XOR salt[:16])
-	ipskBlk, err := aes.NewCipher(ipsk)
+	// 1. SIP023 EIH: AES-ECB(blake3_derive("shadowsocks 2022 identity subkey", iPSK || salt), blake3(uPSK)[:16])
+	idSubkey := deriveSS2022IdentitySubkey(ipsk, salt, keySize)
+	idBlk, err := aes.NewCipher(idSubkey)
 	if err != nil {
 		return nil, nil, err
 	}
 	uHash := computeUPSKHash(upsk)
-	var eihPlain [16]byte
-	for i := 0; i < 16; i++ {
-		eihPlain[i] = uHash[i] ^ salt[i]
-	}
 	var eih [16]byte
-	ipskBlk.Encrypt(eih[:], eihPlain[:])
+	idBlk.Encrypt(eih[:], uHash[:])
 
 	// 2. Session subkey derived from uPSK + salt
 	subkey := deriveSS2022SessionSubkey(upsk, salt, keySize)
@@ -158,12 +165,13 @@ func (s *ss2022MultiServer) DecodeRequest(r io.Reader) (userID string, payload [
 	if _, err := io.ReadFull(r, eih[:]); err != nil {
 		return "", nil, err
 	}
-	var eihDec [16]byte
-	s.ipskAES.Decrypt(eihDec[:], eih[:])
-	var uHash [16]byte
-	for i := 0; i < 16; i++ {
-		uHash[i] = eihDec[i] ^ salt[i]
+	idSubkey := deriveSS2022IdentitySubkey(s.ipsk, salt, s.keySize)
+	idBlk, err := aes.NewCipher(idSubkey)
+	if err != nil {
+		return "", nil, err
 	}
+	var uHash [16]byte
+	idBlk.Decrypt(uHash[:], eih[:])
 
 	s.mu.RLock()
 	user, ok := s.users[uHash]

@@ -3,20 +3,24 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"xiaov2b-node/internal/config"
 )
 
-// P2-4: Structured YAML AST secret masking catches list-first-line items, case-insensitive keys,
-// flow mappings, and commented-out old secrets without regex blind spots.
+// P2-4 & M-14: Structured YAML AST secret masking catches list-first-line items, case-insensitive keys,
+// flow mappings, panel_url userinfo credentials, and commented-out flow/multi-colon secrets.
 func TestMaskConfigYAML(t *testing.T) {
 	raw := `
 outbounds:
   - {name: s5, type: socks5, address: "1.2.3.4:1080", password: "FLOW_PASSWORD_SECRET"}
 nodes:
   - panel_token: "LIST_FIRST_LINE_TOKEN"
-    panel_url: "https://panel.example.com"
+    panel_url: "https://admin:URL_PASS_SECRET@panel.example.com"
     node_id: 1
     node_type: vless
-    # panel_token: "COMMENTED_OLD_SECRET"
+    # {panel_token: "COMMENT_FLOW_TOKEN", password: "COMMENT_FLOW_PASS"}
+    # https://user:COMMENT_URL_PASS@old.panel.example.com
     dns_env:
       cf_dns_api_token: "LOWERCASE_CF_SECRET"
     reality:
@@ -30,7 +34,10 @@ nodes:
 	for _, leak := range []string{
 		"FLOW_PASSWORD_SECRET",
 		"LIST_FIRST_LINE_TOKEN",
-		"COMMENTED_OLD_SECRET",
+		"URL_PASS_SECRET",
+		"COMMENT_FLOW_TOKEN",
+		"COMMENT_FLOW_PASS",
+		"COMMENT_URL_PASS",
 		"LOWERCASE_CF_SECRET",
 		"REALITY_PRIV_SECRET",
 	} {
@@ -40,5 +47,52 @@ nodes:
 	}
 	if !strings.Contains(out, "***REDACTED***") {
 		t.Fatalf("expected ***REDACTED*** placeholders in masked output")
+	}
+}
+
+// M-3 & M-14: ParseDurationDefault("", fallback) returns fallback while "0" returns 0;
+// bare IPv6 DNS servers & invalid reality short_ids / port_range_override are validated cleanly.
+func TestM3AndM14_ConfigValidationAndDurationDefault(t *testing.T) {
+	if got := config.ParseDurationDefault("", 24*time.Hour); got != 24*time.Hour {
+		t.Fatalf("M-3: ParseDurationDefault('', 24h) must return 24h, got %v", got)
+	}
+	if got := config.ParseDurationDefault("0", 24*time.Hour); got != 0 {
+		t.Fatalf("M-3: ParseDurationDefault('0', 24h) must return 0, got %v", got)
+	}
+
+	// Valid bare IPv6 DNS server MUST normalize cleanly
+	validYAML := `
+dns:
+  servers:
+    - "1.1.1.1"
+    - "2606:4700:4700::1111"
+nodes:
+  - name: n1
+    panel_url: "https://panel.example.com"
+    panel_token: "tok"
+    node_id: 1
+    node_type: vless
+    reality:
+      dest: "example.com:443"
+      short_ids: ["a1b2c3d4"]
+`
+	cfg, err := config.Parse([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("expected bare IPv6 DNS server to validate, got: %v", err)
+	}
+	if cfg.DNS.Servers[1] != "[2606:4700:4700::1111]:53" {
+		t.Fatalf("unexpected normalized IPv6 DNS server: %q", cfg.DNS.Servers[1])
+	}
+
+	// Invalid odd-length hex short_id MUST fail validation
+	badSID := strings.Replace(validYAML, `short_ids: ["a1b2c3d4"]`, `short_ids: ["xyz"]`, 1)
+	if _, err := config.Parse([]byte(badSID)); err == nil {
+		t.Fatalf("M-14: expected invalid non-hex reality.short_ids to fail validation")
+	}
+
+	// Invalid port_range_override MUST fail validation
+	badRange := validYAML + "    port_range_override: \"30000-20000\"\n"
+	if _, err := config.Parse([]byte(badRange)); err == nil {
+		t.Fatalf("M-14: expected reversed port_range_override to fail validation")
 	}
 }

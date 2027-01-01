@@ -34,6 +34,8 @@ const (
 	visionMaxContent          = visionMaxBlockSize - visionHeaderMaxLen
 	visionSpliceChunk         = 128 * 1024
 	visionMaxZeroContentPacks = 16
+	visionMaxPadLen           = 16384 // reject abusive 65535B padding blocks (H-11)
+	visionMaxPaddedBlocks     = 64    // cap total padded blocks per connection (H-11)
 )
 
 var (
@@ -130,7 +132,8 @@ func (f *tlsFilter) inspect(buf []byte) {
 			if buf[5] == 0x02 {
 				f.remainingServerHello = (int(buf[3])<<8 | int(buf[4])) + 5
 				f.isTLS12orAbove = true
-				if len(buf) >= 79 && f.remainingServerHello >= 79 {
+				// Support sidLen == 0 ServerHello (min 46 bytes up to cipher suite, M-9).
+				if len(buf) >= 44 && f.remainingServerHello >= 46 {
 					sidLen := int(buf[43])
 					cOff := 43 + sidLen + 1
 					if cOff+2 <= len(buf) {
@@ -337,6 +340,7 @@ func visionRelay(
 		r := clientBufReader
 		plainBuf := make([]byte, 32*1024) // allocated ONCE outside loop
 		zeroContentRun := 0
+		paddedBlocks := 0
 
 		// Unified first-payload reassembly buffer for SNI/HTTP Host/BT inspection across
 		// Vision padding, End, Direct, and unpadded fallback transitions.
@@ -386,7 +390,11 @@ func visionRelay(
 					}
 				}
 				if err != nil {
-					halfCloseWrite(targetConn)
+					if errors.Is(err, io.EOF) {
+						halfCloseWrite(targetConn)
+					} else {
+						abortBoth()
+					}
 					return
 				}
 				continue
@@ -395,43 +403,80 @@ func visionRelay(
 			// Vision padded block: [optional UUID(16) on first block] [cmd:1] [contentLen:2] [paddingLen:2] [content] [padding]
 			var hdr [5]byte
 			if firstBlock {
+				// Read incrementally so non-Vision clients sending <21B first payload never deadlock (M-9)!
 				var peek [21]byte
-				if _, err := io.ReadFull(r, peek[:]); err != nil {
-					abortBoth()
-					return
-				}
-				if bytes.Equal(peek[:16], userUUID[:]) {
-					copy(hdr[:], peek[16:21])
-				} else {
-					// Graceful fallback if client sent unpadded raw bytes.
-					unpadding = false
-					if !inspectChunk(peek[:]) {
+				got := 0
+				isVisionPrefix := true
+				for got < 21 {
+					n, rerr := r.Read(peek[got:])
+					if n > 0 {
+						got += n
+						chk := got
+						if chk > 16 {
+							chk = 16
+						}
+						if !bytes.Equal(peek[:chk], userUUID[:chk]) {
+							isVisionPrefix = false
+							break
+						}
+					}
+					if got >= 21 {
+						break
+					}
+					if rerr != nil {
+						if got > 0 && !bytes.Equal(peek[:min(got, 16)], userUUID[:min(got, 16)]) {
+							isVisionPrefix = false
+							break
+						}
 						abortBoth()
 						return
 					}
-					if err := handle.RecordUpload(ctx, len(peek)); err != nil {
+				}
+				firstBlock = false
+				if isVisionPrefix && got == 21 {
+					copy(hdr[:], peek[16:21])
+				} else {
+					// Graceful fallback if client sent unpadded raw bytes (even <21 bytes!).
+					unpadding = false
+					if !inspectChunk(peek[:got]) {
+						abortBoth()
+						return
+					}
+					if err := handle.RecordUpload(ctx, got); err != nil {
 						abortBoth()
 						return
 					}
 					_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
-					if _, err := targetConn.Write(peek[:]); err != nil {
+					if _, err := targetConn.Write(peek[:got]); err != nil {
 						abortBoth()
 						return
 					}
-					firstBlock = false
 					continue
 				}
-				firstBlock = false
 			} else {
 				if _, err := io.ReadFull(r, hdr[:]); err != nil {
-					halfCloseWrite(targetConn)
+					if errors.Is(err, io.EOF) {
+						halfCloseWrite(targetConn)
+					} else {
+						abortBoth()
+					}
 					return
 				}
+			}
+
+			paddedBlocks++
+			if paddedBlocks > visionMaxPaddedBlocks {
+				abortBoth()
+				return
 			}
 
 			cmd := hdr[0]
 			contentLen := int(binary.BigEndian.Uint16(hdr[1:3]))
 			padLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+			if padLen > visionMaxPadLen {
+				abortBoth()
+				return
+			}
 
 			var content []byte
 			if contentLen > 0 {
@@ -453,12 +498,10 @@ func visionRelay(
 					abortBoth()
 					return
 				}
-				// Charge pure-padding blocks against user upload quota/rate limit to prevent free CPU burn.
-				if contentLen == 0 {
-					if err := handle.RecordUpload(ctx, padLen); err != nil {
-						abortBoth()
-						return
-					}
+				// Unconditionally bill ALL Vision padding bytes (defeats contentLen=1 + padLen=65535 CPU/BW abuse, H-11).
+				if err := handle.RecordUpload(ctx, padLen); err != nil {
+					abortBoth()
+					return
 				}
 			}
 
@@ -522,37 +565,44 @@ func visionRelay(
 						return
 					}
 				}
-				// If client transitioned to Direct before enough first-packet bytes arrived (e.g. contentLen=0, cmd=Direct),
-				// finish bounded sniff on the raw socket BEFORE splicing!
-				if !sniffDone {
-					_ = raw.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-					rawSniff, readErr := audit.ReadSniffBufferWithPrefix(raw, sniffAcc)
-					_ = raw.SetReadDeadline(time.Time{})
-					if len(rawSniff) > len(sniffAcc) {
-						newlyRead := rawSniff[len(sniffAcc):]
-						if err := dialer.InspectFirstPayload(rawSniff); err != nil {
+				// CR-4: NEVER abandon audit sniffing on a 500ms sleep! Keep inspecting user-space reads
+				// until sniffDone becomes true (or connection closes) BEFORE entering kernel splice(2)!
+				for !sniffDone {
+					if idleTimeout > 0 {
+						_ = raw.SetReadDeadline(time.Now().Add(idleTimeout))
+					} else {
+						_ = raw.SetReadDeadline(time.Time{})
+					}
+					n, rErr := raw.Read(plainBuf)
+					if n > 0 {
+						if !inspectChunk(plainBuf[:n]) {
 							abortBoth()
 							return
 						}
-						if err := handle.RecordUpload(ctx, len(newlyRead)); err != nil {
+						if err := handle.RecordUpload(ctx, n); err != nil {
 							abortBoth()
 							return
 						}
 						_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
-						if _, err := targetConn.Write(newlyRead); err != nil {
+						if _, wErr := targetConn.Write(plainBuf[:n]); wErr != nil {
 							abortBoth()
 							return
 						}
 					}
-					if readErr != nil && !isTimeoutErr(readErr) {
-						halfCloseWrite(targetConn)
+					if rErr != nil {
+						if errors.Is(rErr, io.EOF) {
+							halfCloseWrite(targetConn)
+						} else {
+							abortBoth()
+						}
 						return
 					}
-					sniffDone = true
-					sniffAcc = nil
 				}
-				directStreamHalf(ctx, targetConn, raw, handle, true, idleTimeout)
-				halfCloseWrite(targetConn)
+				if dErr := directStreamHalf(ctx, targetConn, raw, handle, true, idleTimeout); errors.Is(dErr, io.EOF) {
+					halfCloseWrite(targetConn)
+				} else {
+					abortBoth()
+				}
 				return
 			default:
 				abortBoth()
@@ -651,8 +701,11 @@ func visionRelay(
 								return
 							}
 						}
-						directStreamHalf(ctx, rawClient, targetConn, handle, false, idleTimeout)
-						halfCloseWrite(rawClient)
+						if dErr := directStreamHalf(ctx, rawClient, targetConn, handle, false, idleTimeout); errors.Is(dErr, io.EOF) {
+							halfCloseWrite(rawClient)
+						} else {
+							abortBoth()
+						}
 						return
 					}
 					if len(rest) > 0 {
@@ -666,6 +719,10 @@ func visionRelay(
 				}
 			}
 			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					abortBoth()
+					return
+				}
 				if !respHeaderSent && !s2cDirect.Load() {
 					_ = clientTLS.SetWriteDeadline(time.Now().Add(writeTimeout))
 					_, _ = clientTLS.Write([]byte{0x00, 0x00})
@@ -692,19 +749,20 @@ func isTimeoutErr(err error) bool {
 // Re-evaluates handle.HasSpeedLimit() every chunk so dynamic panel speed-limit changes take
 // effect on active Vision Direct streams without disconnecting the user:
 //   - Unlimited users: 128 KiB chunked io.CopyN -> Linux kernel splice(2) zero-copy!
-//     (If a chunk times out AFTER transferring n > 0 bytes, deadlines are renewed rather than disconnecting slow active streams!)
-//   - Speed-limited users: 32 KiB user-space copy with token-bucket enforcement.
-func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.UserHandle, isUpload bool, idleTimeout time.Duration) {
-	writeTimeout := idleTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = 60 * time.Second
-	}
+//   - When idleTimeout == 0, clears both read & write deadlines so idle long connections are NEVER
+//     falsely killed on their first write after 60s (H-2); when idleTimeout > 0, sets dst write
+//     deadline to idleTimeout + 60s so write deadline never expires while waiting for src reads.
+func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.UserHandle, isUpload bool, idleTimeout time.Duration) error {
 	var copyBuf []byte
 	for {
 		if idleTimeout > 0 {
-			_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+			now := time.Now()
+			_ = src.SetReadDeadline(now.Add(idleTimeout))
+			_ = dst.SetWriteDeadline(now.Add(idleTimeout + 60*time.Second))
+		} else {
+			_ = src.SetReadDeadline(time.Time{})
+			_ = dst.SetWriteDeadline(time.Time{})
 		}
-		_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
 		if !handle.HasSpeedLimit() {
 			n, err := io.CopyN(dst, src, visionSpliceChunk)
 			if n > 0 {
@@ -719,7 +777,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 					// Active low-bandwidth stream (e.g. SSH/WebSocket) made forward progress before reaching 128 KiB.
 					continue
 				}
-				return
+				return err
 			}
 			continue
 		}
@@ -736,15 +794,19 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 				limErr = handle.RecordDownload(ctx, n)
 			}
 			if limErr != nil {
-				return
+				return limErr
 			}
-			_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if idleTimeout > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			} else {
+				_ = dst.SetWriteDeadline(time.Now().Add(60 * time.Second))
+			}
 			if _, wErr := dst.Write(copyBuf[:n]); wErr != nil {
-				return
+				return wErr
 			}
 		}
 		if rErr != nil {
-			return
+			return rErr
 		}
 	}
 }
@@ -802,13 +864,16 @@ func randomVisionPad(contentLen int, longPad bool) int {
 // to Xray-core CanSpliceCopy=3) for VLESS+Vision XUDP (cmd=0x03) and UDP (cmd=0x02) connections.
 type visionStreamConn struct {
 	net.Conn
+	ctx    context.Context
 	r      io.Reader
 	uuid   [16]byte
+	handle *limiter.UserHandle
 
 	readMu         sync.Mutex
 	readFirst      bool
 	unpadding      bool
 	zeroContentRun int
+	paddedBlocks   int
 	readBuf        bytes.Buffer
 
 	writeMu        sync.Mutex
@@ -818,11 +883,13 @@ type visionStreamConn struct {
 	writePackets   int
 }
 
-func newVisionStreamConn(conn net.Conn, r io.Reader, uuid [16]byte) *visionStreamConn {
+func newVisionStreamConn(ctx context.Context, conn net.Conn, r io.Reader, uuid [16]byte, handle *limiter.UserHandle) *visionStreamConn {
 	return &visionStreamConn{
 		Conn:        conn,
+		ctx:         ctx,
 		r:           r,
 		uuid:        uuid,
+		handle:      handle,
 		readFirst:   true,
 		unpadding:   true,
 		paddingMode: true,
@@ -862,9 +929,16 @@ func (v *visionStreamConn) Read(p []byte) (int, error) {
 			}
 		}
 
+		v.paddedBlocks++
+		if v.paddedBlocks > visionMaxPaddedBlocks {
+			return 0, errors.New("excessive vision padded blocks on mux/udp stream")
+		}
 		cmd := hdr[0]
 		cLen := int(binary.BigEndian.Uint16(hdr[1:3]))
 		pLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if pLen > visionMaxPadLen {
+			return 0, errors.New("excessive vision padding length on mux/udp stream")
+		}
 		if cLen > 0 {
 			v.zeroContentRun = 0
 			content := make([]byte, cLen)
@@ -881,6 +955,12 @@ func (v *visionStreamConn) Read(p []byte) (int, error) {
 		if pLen > 0 {
 			if _, err := io.CopyN(io.Discard, v.r, int64(pLen)); err != nil {
 				return 0, err
+			}
+			// Unconditionally bill and rate-limit Vision padding on UDP/XUDP streams (H-11).
+			if v.handle != nil {
+				if err := v.handle.RecordUpload(v.ctx, pLen); err != nil {
+					return 0, err
+				}
 			}
 		}
 		switch cmd {

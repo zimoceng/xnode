@@ -3,7 +3,9 @@ package audit
 import (
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // Full IANA bogon, private, loopback, link-local, multicast, CGNAT, and IPv6 transition prefixes (P1-11).
@@ -54,7 +56,18 @@ func mustParsePrefixes(cidrs []string) []netip.Prefix {
 type IPFilter struct {
 	BlockPrivate  bool
 	AllowLoopback bool // strictly for unit/integration tests; always false in production
+	mu            sync.RWMutex
 	ExtraBlocked  []netip.Prefix
+}
+
+// SetExtraBlocked atomically replaces custom panel/config blocked IP/CIDR prefixes (M-6).
+func (f *IPFilter) SetExtraBlocked(prefixes []netip.Prefix) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.ExtraBlocked = append([]netip.Prefix(nil), prefixes...)
+	f.mu.Unlock()
 }
 
 // NewIPFilter constructs a production SSRF filter (AllowLoopback=false).
@@ -88,7 +101,10 @@ func (f *IPFilter) IsBlockedAddr(addr netip.Addr) bool {
 	}
 
 	unmapped := addr.Unmap()
-	for _, p := range f.ExtraBlocked {
+	f.mu.RLock()
+	extra := f.ExtraBlocked
+	f.mu.RUnlock()
+	for _, p := range extra {
 		if p.Contains(addr) || p.Contains(unmapped) {
 			return true
 		}
@@ -121,23 +137,91 @@ func (f *IPFilter) IsBlockedAddr(addr netip.Addr) bool {
 	return false
 }
 
-// IsBlockedLiteralHost checks whether host is a literal IP (including bracketed or zone-scoped IPv6
-// like "fe80::1%eth0") that violates the SSRF filter. Returns (isLiteralIP, blocked).
+// IsBlockedLiteralHost checks whether host is a literal IP (including bracketed, trailing-dot,
+// zone-scoped IPv6 like "fe80::1%eth0", or non-standard octal/hex/integer/short IPv4 forms like
+// "127.1", "0177.0.0.1", "2130706433", "0x7f000001") that violates the SSRF filter (H-9).
 func (f *IPFilter) IsBlockedLiteralHost(host string) (isLiteral bool, blocked bool) {
 	h := strings.TrimSpace(host)
 	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	h = strings.TrimRight(h, ".")
 	if h == "" {
 		return false, false
 	}
-	addr, err := netip.ParseAddr(h)
-	if err != nil {
-		// Also catch numeric/octal/hex obfuscated IPv4 or zone-scoped junk containing '%'
-		if strings.ContainsRune(h, '%') {
-			return true, f != nil && f.BlockPrivate
-		}
-		return false, false
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return true, f.IsBlockedAddr(addr)
 	}
-	return true, f.IsBlockedAddr(addr)
+	if strings.ContainsRune(h, '%') {
+		return true, f != nil && f.BlockPrivate
+	}
+	if addr, ok := parseNonStandardIPv4(h); ok {
+		return true, f.IsBlockedAddr(addr)
+	}
+	return false, false
+}
+
+// IsBlockedInternalHostname detects hostnames reserved for local/internal networks that MUST NOT
+// be forwarded to upstream SOCKS5 proxies when BlockPrivate is active (H-9).
+func (f *IPFilter) IsBlockedInternalHostname(host string) bool {
+	if f == nil || !f.BlockPrivate {
+		return false
+	}
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	if h == "" {
+		return true
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".home.arpa") ||
+		strings.HasSuffix(h, ".localdomain") {
+		return true
+	}
+	// Single-label hostnames without dots (e.g. "router", "metadata", "redis") target local search domains.
+	if !strings.ContainsRune(h, '.') && !strings.ContainsRune(h, ':') {
+		return true
+	}
+	return false
+}
+
+// parseNonStandardIPv4 parses inet_aton-style obfuscated IPv4 notations:
+// 1-part integer/hex/octal ("2130706433", "0x7f000001"), 2-part ("127.1"), 3-part ("127.0.1"),
+// or 4-part with octal/hex components ("0177.0.0.1").
+func parseNonStandardIPv4(s string) (netip.Addr, bool) {
+	parts := strings.Split(s, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, p := range parts {
+		if p == "" {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(p, 0, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
 }
 
 // IsPlaintextBT checks whether a payload chunk carries plaintext BitTorrent,
@@ -156,16 +240,16 @@ func IsPlaintextBT(payload []byte) bool {
 		payload[4] == 0x27 && payload[5] == 0x10 && payload[6] == 0x19 && payload[7] == 0x80 {
 		return true
 	}
-	// 3. BitTorrent UDP DHT bencoded queries (d1:ad2:id20:... or d1:rd2:id20:... or d1:y1:q...)
+	// 3. BitTorrent UDP DHT bencoded queries/responses (d1:ad2:id20:..., d1:rd2:id20:..., d1:y1:q..., M-6)
 	if len(payload) >= 12 && payload[0] == 'd' {
 		headLen := len(payload)
-		if headLen > 96 {
-			headLen = 96
+		if headLen > 256 {
+			headLen = 256
 		}
 		head := string(payload[:headLen])
-		if strings.Contains(head, "1:ad2:id20:") || strings.Contains(head, "1:q4:ping") ||
-			strings.Contains(head, "1:q9:find_node") || strings.Contains(head, "1:q9:get_peers") ||
-			strings.Contains(head, "1:q13:announce_peer") {
+		if strings.Contains(head, "1:ad2:id20:") || strings.Contains(head, "1:rd2:id20:") ||
+			strings.Contains(head, "1:q4:ping") || strings.Contains(head, "1:q9:find_node") ||
+			strings.Contains(head, "1:q9:get_peers") || strings.Contains(head, "1:q13:announce_peer") {
 			return true
 		}
 	}

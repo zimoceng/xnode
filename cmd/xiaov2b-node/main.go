@@ -13,8 +13,10 @@ import (
 	"log/slog"
 	"net/http"
 	_ "net/http/pprof"
+	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"time"
 
 	mierulog "github.com/enfein/mieru/v3/pkg/log"
+	"golang.org/x/time/rate"
 	"gopkg.in/yaml.v3"
 
 	"xiaov2b-node/internal/audit"
@@ -34,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.0"
+	version   = "1.1.1"
 	buildTime = "dev"
 )
 
@@ -94,13 +97,17 @@ func main() {
 			os.Exit(1)
 		}
 		parts := make([]string, 0, len(cfg.Nodes))
+		var warnings []string
 		for _, n := range cfg.Nodes {
 			if strings.HasPrefix(strings.ToLower(n.PanelURL), "http://") {
-				fmt.Fprintf(os.Stderr, "WARNING: node %q uses plaintext http:// panel_url (use https:// in production)\n", n.Name)
+				warnings = append(warnings, fmt.Sprintf("WARNING: node %q uses plaintext http:// panel_url (use https:// in production)", n.Name))
 			}
 			parts = append(parts, fmt.Sprintf("%s[%s#%d]", n.Name, n.NodeType, n.NodeID))
 		}
 		fmt.Printf("config OK (%d node(s) configured: %s)\n", len(cfg.Nodes), strings.Join(parts, ", "))
+		for _, w := range warnings {
+			fmt.Fprintln(os.Stderr, w)
+		}
 		return
 	}
 
@@ -321,7 +328,12 @@ func runDeepConfigCheck(cfg *config.Config) error {
 		return fmt.Errorf("outbounds: %w", err)
 	}
 	for i, n := range cfg.Nodes {
-		if n.CertMode == "file" {
+		hasCert := strings.TrimSpace(n.CertFile) != ""
+		hasKey := strings.TrimSpace(n.KeyFile) != ""
+		if n.CertMode == "file" || (n.CertMode == "auto" && (hasCert || hasKey)) {
+			if !hasCert || !hasKey {
+				return fmt.Errorf("nodes[%d] (%s): cert_file and key_file must both be set when specified under cert_mode=%s", i, n.Name, n.CertMode)
+			}
 			if _, err := tls.LoadX509KeyPair(n.CertFile, n.KeyFile); err != nil {
 				return fmt.Errorf("nodes[%d] (%s): invalid cert_file/key_file: %w", i, n.Name, err)
 			}
@@ -384,22 +396,27 @@ func isSensitiveYAMLKey(k string) bool {
 	return false
 }
 
+var (
+	commentSensitiveKVRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:panel_token|password|private_key|obfs_password|api_token|api_key|secret|token)[a-z0-9_-]*)\s*:\s*([^,\}\]\n]+)`)
+	commentURLUserinfoRe = regexp.MustCompile(`(?i)(https?://)([^/\s@]+)@`)
+)
+
+func redactURLUserinfo(s string) string {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.User == nil {
+		return s
+	}
+	u.User = url.User("***REDACTED***")
+	return u.String()
+}
+
 func maskCommentSecrets(comment string) string {
 	if comment == "" {
 		return ""
 	}
-	lines := strings.Split(comment, "\n")
-	for i, line := range lines {
-		idx := strings.IndexByte(line, ':')
-		if idx <= 0 {
-			continue
-		}
-		keyPart := strings.TrimLeft(line[:idx], "#- \t")
-		if isSensitiveYAMLKey(keyPart) && strings.TrimSpace(line[idx+1:]) != "" {
-			lines[i] = line[:idx+1] + " \"***REDACTED***\""
-		}
-	}
-	return strings.Join(lines, "\n")
+	out := commentURLUserinfoRe.ReplaceAllString(comment, "${1}***REDACTED***@")
+	out = commentSensitiveKVRe.ReplaceAllString(out, `${1}: "***REDACTED***"`)
+	return out
 }
 
 func maskYAMLNode(n *yaml.Node) {
@@ -416,13 +433,18 @@ func maskYAMLNode(n *yaml.Node) {
 			k.HeadComment = maskCommentSecrets(k.HeadComment)
 			k.LineComment = maskCommentSecrets(k.LineComment)
 			k.FootComment = maskCommentSecrets(k.FootComment)
-			if k.Kind == yaml.ScalarNode && isSensitiveYAMLKey(k.Value) && v.Kind == yaml.ScalarNode && strings.TrimSpace(v.Value) != "" {
-				v.Value = "***REDACTED***"
-				v.Tag = "!!str"
-				v.HeadComment = maskCommentSecrets(v.HeadComment)
-				v.LineComment = maskCommentSecrets(v.LineComment)
-				v.FootComment = maskCommentSecrets(v.FootComment)
-				continue
+			if k.Kind == yaml.ScalarNode && v.Kind == yaml.ScalarNode && strings.TrimSpace(v.Value) != "" {
+				if isSensitiveYAMLKey(k.Value) {
+					v.Value = "***REDACTED***"
+					v.Tag = "!!str"
+					v.HeadComment = maskCommentSecrets(v.HeadComment)
+					v.LineComment = maskCommentSecrets(v.LineComment)
+					v.FootComment = maskCommentSecrets(v.FootComment)
+					continue
+				}
+				if strings.Contains(v.Value, "://") && strings.Contains(v.Value, "@") {
+					v.Value = redactURLUserinfo(v.Value)
+				}
 			}
 			maskYAMLNode(v)
 		}
@@ -431,6 +453,30 @@ func maskYAMLNode(n *yaml.Node) {
 	for _, child := range n.Content {
 		maskYAMLNode(child)
 	}
+}
+
+type rateLimitedHandler struct {
+	inner slog.Handler
+	lim   *rate.Limiter
+}
+
+func (h *rateLimitedHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
+	return h.inner.Enabled(ctx, lvl)
+}
+
+func (h *rateLimitedHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn && !h.lim.Allow() {
+		return nil
+	}
+	return h.inner.Handle(ctx, r)
+}
+
+func (h *rateLimitedHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &rateLimitedHandler{inner: h.inner.WithAttrs(attrs), lim: h.lim}
+}
+
+func (h *rateLimitedHandler) WithGroup(name string) slog.Handler {
+	return &rateLimitedHandler{inner: h.inner.WithGroup(name), lim: h.lim}
 }
 
 func initLogger(lc config.LogConfig) *slog.Logger {
@@ -446,10 +492,23 @@ func initLogger(lc config.LogConfig) *slog.Logger {
 		lvl = slog.LevelWarn
 	}
 	opts := &slog.HandlerOptions{Level: lvl}
+	var h slog.Handler
 	if strings.EqualFold(lc.Format, "json") {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+		h = slog.NewJSONHandler(os.Stdout, opts)
+	} else {
+		h = slog.NewTextHandler(os.Stdout, opts)
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+	if lc.RateLimitPerSec > 0 {
+		burst := lc.RateLimitPerSec * 2
+		if burst < 10 {
+			burst = 10
+		}
+		h = &rateLimitedHandler{
+			inner: h,
+			lim:   rate.NewLimiter(rate.Limit(lc.RateLimitPerSec), burst),
+		}
+	}
+	return slog.New(h)
 }
 
 func applyRuntimeTuning(rc config.RuntimeConfig) {

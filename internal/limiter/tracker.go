@@ -39,6 +39,11 @@ type Options struct {
 	GlobalActiveConns     *atomic.Int64 // optional shared counter across all nodes in the process
 }
 
+type connEntry struct {
+	closer io.Closer
+	ip     string
+}
+
 type userState struct {
 	id          int
 	uuid        string
@@ -52,7 +57,7 @@ type userState struct {
 
 	mu          sync.Mutex
 	evicted     bool                 // prevents SyncUsers vs RegisterConn zombie-connection race (P0-7)
-	conns       map[io.Closer]string // closer -> normalized client IP (IPv6 grouped by /64)
+	conns       map[uint64]connEntry // unique connID -> (closer, normalized client IP) (M-8)
 	ipCounts    map[string]int       // normalized client IP -> active conn count
 	udpSessions int
 }
@@ -61,7 +66,7 @@ func newUserState(spec UserSpec) *userState {
 	st := &userState{
 		id:       spec.ID,
 		uuid:     spec.UUID,
-		conns:    make(map[io.Closer]string, 4),
+		conns:    make(map[uint64]connEntry, 4),
 		ipCounts: make(map[string]int, 2),
 	}
 	st.applyLimits(spec.SpeedLimitMbps, spec.DeviceLimit)
@@ -115,14 +120,20 @@ type Manager struct {
 	opts        Options
 	globalConns *atomic.Int64 // points to opts.GlobalActiveConns if set, else &localConns
 	localConns  atomic.Int64
+	nextConnID  atomic.Uint64
 
 	mu             sync.RWMutex
 	users          map[string]*userState // uuid -> state
 	remoteAlive    map[int]int           // uid -> global alive IP count from panel alivelist
-	lastReportedIP map[int]int           // uid -> local IP count last pushed by THIS node (prevents self double-counting!)
+	lastReportedIP map[int]int           // uid -> local IP count last confirmed pushed by THIS node
 
 	retiredMu      sync.Mutex
 	retiredTraffic map[int][2]int64 // traffic salvaged from evicted/removed users (P1-2)
+}
+
+// MaxConns returns the configured hard global connection cap (0 = unlimited).
+func (m *Manager) MaxConns() int {
+	return m.opts.MaxConns
 }
 
 // NewManager creates an isolated per-node traffic & connection manager.
@@ -225,8 +236,8 @@ func (m *Manager) SyncUsers(specs []UserSpec) (added, removed, updated int) {
 		evicted.mu.Lock()
 		evicted.evicted = true
 		closers := make([]io.Closer, 0, len(evicted.conns))
-		for c := range evicted.conns {
-			closers = append(closers, c)
+		for _, entry := range evicted.conns {
+			closers = append(closers, entry.closer)
 		}
 		evicted.mu.Unlock()
 
@@ -236,6 +247,48 @@ func (m *Manager) SyncUsers(specs []UserSpec) (added, removed, updated int) {
 		m.salvageTraffic(evicted)
 	}
 	return added, removed, updated
+}
+
+// CheckDeviceLimit validates whether uuid is active and clientIP is within the user's cluster-wide
+// device_limit WITHOUT reserving a connection slot (used for early QUIC/session admission, H-12).
+func (m *Manager) CheckDeviceLimit(uuid, clientIP string) error {
+	m.mu.RLock()
+	st, ok := m.users[uuid]
+	remoteCount := 0
+	lastSelf := 0
+	if ok {
+		remoteCount = m.remoteAlive[st.id]
+		lastSelf = m.lastReportedIP[st.id]
+	}
+	m.mu.RUnlock()
+	if !ok {
+		return ErrUserNotFound
+	}
+	ip := normalizeIP(clientIP)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.evicted {
+		return ErrUserNotFound
+	}
+	if !m.opts.EnforceDeviceLimit {
+		return nil
+	}
+	limit := int(st.deviceLimit.Load())
+	if limit <= 0 {
+		return nil
+	}
+	if _, alreadyActiveOnIP := st.ipCounts[ip]; alreadyActiveOnIP {
+		return nil
+	}
+	otherNodes := remoteCount - lastSelf
+	if otherNodes < 0 {
+		otherNodes = 0
+	}
+	effective := len(st.ipCounts) + otherNodes
+	if effective >= limit {
+		return fmt.Errorf("%w: active=%d limit=%d", ErrDeviceLimitExceeded, effective, limit)
+	}
+	return nil
 }
 
 // IsActive returns true if uuid is currently registered and not evicted on this node.
@@ -319,48 +372,45 @@ func (m *Manager) RegisterConn(uuid, clientIP string, closer io.Closer) (*UserHa
 			}
 		}
 	}
-	st.conns[closer] = ip
+	cid := m.nextConnID.Add(1)
+	st.conns[cid] = connEntry{closer: closer, ip: ip}
 	st.ipCounts[ip]++
 	st.mu.Unlock()
 
 	return &UserHandle{
 		mgr:    m,
 		state:  st,
-		closer: closer,
+		connID: cid,
 	}, nil
 }
 
 // AcquireUDPSession reserves a UDP NAT slot under the per-user hard cap.
+// Guarded by h.released under h.state.mu so concurrent Release() can never leak slots (M-8).
 func (h *UserHandle) AcquireUDPSession() error {
 	limit := h.mgr.opts.MaxUDPSessionsPerUser
 	h.state.mu.Lock()
 	defer h.state.mu.Unlock()
-	if h.state.evicted {
+	if h.state.evicted || h.released {
 		return ErrUserNotFound
 	}
 	if limit > 0 && h.state.udpSessions >= limit {
 		return ErrUserUDPSessionLimit
 	}
 	h.state.udpSessions++
-	h.udpHeld.Add(1)
+	h.udpHeld++
 	return nil
 }
 
-// ReleaseUDPSession idempotently releases one UDP NAT slot previously acquired by THIS handle (P1-7).
+// ReleaseUDPSession idempotently releases one UDP NAT slot previously acquired by THIS handle (P1-7, M-8).
 func (h *UserHandle) ReleaseUDPSession() {
-	for {
-		cur := h.udpHeld.Load()
-		if cur <= 0 {
-			return
-		}
-		if h.udpHeld.CompareAndSwap(cur, cur-1) {
-			h.state.mu.Lock()
-			if h.state.udpSessions > 0 {
-				h.state.udpSessions--
-			}
-			h.state.mu.Unlock()
-			return
-		}
+	h.state.mu.Lock()
+	defer h.state.mu.Unlock()
+	if h.udpHeld <= 0 {
+		return
+	}
+	h.udpHeld--
+	if h.state.udpSessions > 0 {
+		h.state.udpSessions--
 	}
 }
 
@@ -398,9 +448,10 @@ func (m *Manager) DrainTraffic() map[int][2]int64 {
 	return out
 }
 
-// SnapshotAlive returns active user IP lists formatted as "<ip>_<nodeID>" and records
-// local IP counts to prevent self double-counting in cluster device_limit checks.
-func (m *Manager) SnapshotAlive(nodeID int) (alive map[int][]string, onlineUsers int) {
+// SnapshotAlivePending returns active user IP lists formatted as "<ip>_<nodeID>" and
+// the local per-user IP counts WITHOUT updating lastReportedIP yet. Callers MUST invoke
+// ConfirmAliveReported(selfCounts) ONLY after the panel accepts /alive (M-8).
+func (m *Manager) SnapshotAlivePending(nodeID int) (alive map[int][]string, selfCounts map[int]int, onlineUsers int) {
 	m.mu.RLock()
 	users := make([]*userState, 0, len(m.users))
 	for _, st := range m.users {
@@ -409,7 +460,7 @@ func (m *Manager) SnapshotAlive(nodeID int) (alive map[int][]string, onlineUsers
 	m.mu.RUnlock()
 
 	alive = make(map[int][]string)
-	selfCounts := make(map[int]int)
+	selfCounts = make(map[int]int)
 	for _, st := range users {
 		st.mu.Lock()
 		if len(st.ipCounts) > 0 {
@@ -423,10 +474,25 @@ func (m *Manager) SnapshotAlive(nodeID int) (alive map[int][]string, onlineUsers
 		}
 		st.mu.Unlock()
 	}
+	return alive, selfCounts, onlineUsers
+}
 
+// ConfirmAliveReported records local IP counts after a successful /alive push so subsequent
+// cluster device_limit checks deduct this node's own reported IPs accurately (M-8).
+func (m *Manager) ConfirmAliveReported(selfCounts map[int]int) {
+	if selfCounts == nil {
+		selfCounts = make(map[int]int)
+	}
 	m.mu.Lock()
 	m.lastReportedIP = selfCounts
 	m.mu.Unlock()
+}
+
+// SnapshotAlive returns active user IP lists formatted as "<ip>_<nodeID>" and immediately
+// records selfCounts (convenience helper for tests; production push loop uses SnapshotAlivePending + ConfirmAliveReported).
+func (m *Manager) SnapshotAlive(nodeID int) (alive map[int][]string, onlineUsers int) {
+	alive, selfCounts, onlineUsers := m.SnapshotAlivePending(nodeID)
+	m.ConfirmAliveReported(selfCounts)
 	return alive, onlineUsers
 }
 
@@ -455,8 +521,8 @@ func (m *Manager) CloseAll() {
 		st.mu.Lock()
 		st.evicted = true
 		closers := make([]io.Closer, 0, len(st.conns))
-		for c := range st.conns {
-			closers = append(closers, c)
+		for _, entry := range st.conns {
+			closers = append(closers, entry.closer)
 		}
 		st.mu.Unlock()
 		for _, c := range closers {
@@ -467,11 +533,12 @@ func (m *Manager) CloseAll() {
 
 // UserHandle tracks a single active connection's accounting, UDP slot ownership, and cleanup.
 type UserHandle struct {
-	mgr     *Manager
-	state   *userState
-	closer  io.Closer
-	udpHeld atomic.Int32
-	once    sync.Once
+	mgr      *Manager
+	state    *userState
+	connID   uint64
+	udpHeld  int  // guarded by state.mu (M-8)
+	released bool // guarded by state.mu (M-8)
+	once     sync.Once
 }
 
 func (h *UserHandle) UserID() int  { return h.state.id }
@@ -509,23 +576,26 @@ func (h *UserHandle) AddDownloadOnly(n int64) {
 	}
 }
 
-// Release unregisters the connection from the user's active IP table, releases any
-// unreleased UDP slots owned by this handle, and salvages final bytes if user was evicted.
+// Release unregisters the connection from the user's active IP table, atomically releases any
+// unreleased UDP slots owned by this handle, and salvages final bytes if user was evicted (M-8).
 func (h *UserHandle) Release() {
 	h.once.Do(func() {
-		// Release any leftover UDP slots held by this handle.
-		for h.udpHeld.Load() > 0 {
-			h.ReleaseUDPSession()
-		}
-
 		h.state.mu.Lock()
+		h.released = true
+		if h.udpHeld > 0 {
+			h.state.udpSessions -= h.udpHeld
+			if h.state.udpSessions < 0 {
+				h.state.udpSessions = 0
+			}
+			h.udpHeld = 0
+		}
 		evicted := h.state.evicted
-		if ip, ok := h.state.conns[h.closer]; ok {
-			delete(h.state.conns, h.closer)
-			if cnt := h.state.ipCounts[ip] - 1; cnt <= 0 {
-				delete(h.state.ipCounts, ip)
+		if entry, ok := h.state.conns[h.connID]; ok {
+			delete(h.state.conns, h.connID)
+			if cnt := h.state.ipCounts[entry.ip] - 1; cnt <= 0 {
+				delete(h.state.ipCounts, entry.ip)
 			} else {
-				h.state.ipCounts[ip] = cnt
+				h.state.ipCounts[entry.ip] = cnt
 			}
 			h.mgr.releaseGlobalSlot()
 		}

@@ -565,14 +565,21 @@ func (s *Server) handleTCPConn(ctx context.Context, raw net.Conn) {
 	defer handle.Release()
 
 	// 7. Full first-packet audit (BT + SNI/HTTP Host) on 0-RTT initialPayload BEFORE dialing target!
+	// If client dialed a literal IP, rewrite dstHost to sniffed SNI/HTTP Host so DNS unlock & SOCKS5 chains match (M-12).
+	dstHost := dstAddr.Host
 	if len(initialPayload) > 0 {
 		if err := s.deps.Dialer.InspectFirstPayload(initialPayload); err != nil {
 			return
 		}
+		if s.deps.Dialer.Sniff && net.ParseIP(dstHost) != nil {
+			if sniffed, _ := audit.SniffHost(initialPayload); sniffed != "" {
+				dstHost = sniffed
+			}
+		}
 	}
 
 	// 8. Dial target (DNS unlock -> post-DNS SSRF -> TCP connect)
-	targetConn, err := s.deps.Dialer.DialTCP(ctx, dstAddr.Host, dstAddr.Port)
+	targetConn, err := s.deps.Dialer.DialTCP(ctx, dstHost, dstAddr.Port)
 	if err != nil {
 		return
 	}
@@ -767,7 +774,9 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 	var sessions sync.Map // key: clientAddr|sessionID -> *udpSession
 
 	// Periodic idle UDP session GC (enforces >= 65s minimum hold so replay window covers +/-30s clock window).
+	s.wg.Add(1)
 	go func() {
+		defer s.wg.Done()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		idle := s.deps.UDPIdleTimeout
@@ -832,12 +841,27 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 			continue
 		}
 
-		// 3. Decrypt body with AEAD(uPSK_subkey(sessionID), nonce=sepHdr[4:16])
-		bodyKey := s.deriveSubkey(user.upsk, sepHdr[:8])
-		aead, err := s.newAEAD(bodyKey)
-		if err != nil {
-			continue
+		// 3. Look up existing session FIRST to reuse cached AEAD cipher (zero redundant BLAKE3+AES per packet, H-13)!
+		// Key includes user.uuid to prevent cross-user session collision.
+		sessKey := fmt.Sprintf("%s|%s|%d", user.uuid, clientAddr.String(), sessionID)
+		var (
+			sess     *udpSession
+			aead     cipher.AEAD
+			existing bool
+		)
+		if v, loaded := sessions.Load(sessKey); loaded {
+			sess = v.(*udpSession)
+			aead = sess.aead
+			existing = true
+		} else {
+			bodyKey := s.deriveSubkey(user.upsk, sepHdr[:8])
+			var aErr error
+			aead, aErr = s.newAEAD(bodyKey)
+			if aErr != nil {
+				continue
+			}
 		}
+
 		body, err := aead.Open(nil, sepHdr[4:16], buf[32:n], nil)
 		if err != nil || len(body) < 11 || body[0] != typeClientStream {
 			continue
@@ -847,7 +871,7 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 			continue
 		}
 		padLen := int(binary.BigEndian.Uint16(body[9:11]))
-		if 11+padLen >= len(body) {
+		if padLen > maxPaddingLen || 11+padLen >= len(body) {
 			continue
 		}
 		addr, consumed, err := protocol.ParseSocks5Addr(body[11+padLen:])
@@ -859,10 +883,7 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 			continue
 		}
 
-		sessKey := fmt.Sprintf("%s|%d", clientAddr.String(), sessionID)
-		var sess *udpSession
-		if v, loaded := sessions.Load(sessKey); loaded {
-			sess = v.(*udpSession)
+		if existing {
 			sess.mu.Lock()
 			if !sess.replay.CheckAndAccept(clientPktID) {
 				sess.mu.Unlock()
@@ -898,8 +919,9 @@ func (s *Server) udpServeLoop(ctx context.Context, pc *net.UDPConn) {
 			}
 			sess.replay.CheckAndAccept(clientPktID)
 			sessions.Store(sessKey, sess)
-			go s.udpSenderLoop(ctx, sess, &sessions, sessKey)
-			go s.udpReplyLoop(ctx, pc, sess, &sessions, sessKey)
+			s.wg.Add(2)
+			go func() { defer s.wg.Done(); s.udpSenderLoop(ctx, sess, &sessions, sessKey) }()
+			go func() { defer s.wg.Done(); s.udpReplyLoop(ctx, pc, sess, &sessions, sessKey) }()
 		}
 
 		// Non-blocking enqueue to per-session sender goroutine so DNS/rate-limit never stalls udpServeLoop!
@@ -961,6 +983,10 @@ func (s *Server) udpReplyLoop(ctx context.Context, srvPC *net.UDPConn, sess *udp
 			return
 		}
 		sess.mu.Lock()
+		if sess.pktID == math.MaxUint64 {
+			sess.mu.Unlock()
+			return // prevent 64-bit UDP packetID wraparound / AES-GCM nonce reuse (M-12)
+		}
 		sess.lastActive = time.Now()
 		pktID := sess.pktID
 		sess.pktID++

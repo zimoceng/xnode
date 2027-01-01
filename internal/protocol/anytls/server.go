@@ -47,16 +47,20 @@ const (
 	cmdHeartResponse       uint8 = 9
 	cmdServerSettings      uint8 = 10
 
-	uotV2MagicHost       = "sp.v2.udp-over-tcp.arpa"
-	maxStreamsPerSession = 256
-	streamQueueCap       = 32
-	frameWriteTimeout    = 30 * time.Second
+	uotV2MagicHost         = "sp.v2.udp-over-tcp.arpa"
+	maxStreamsPerSession   = 256
+	streamQueueCap         = 256
+	streamMaxBufferedBytes = 1 << 20 // 1 MiB per-stream byte budget
+	streamPushBackpressure = 50 * time.Millisecond
+	frameWriteTimeout      = 30 * time.Second
 
-	// UoT v2 Socksaddr ATYP values (distinct from RFC 1928!)
+	// UoT v2 per-packet Socksaddr ATYP values (SagerNet/sing uot.AddrParser; distinct from stream header RFC 1928!)
 	uotAtypIPv4   byte = 0x00
 	uotAtypIPv6   byte = 0x01
 	uotAtypDomain byte = 0x02
 )
+
+var errStreamAborted = errors.New("anytls stream aborted")
 
 const defaultPaddingScheme = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000"
 
@@ -76,7 +80,11 @@ type Server struct {
 }
 
 func New(deps protocol.Deps) *Server {
-	scheme := parsePaddingScheme(deps.PanelConfig.PaddingScheme)
+	var rawScheme json.RawMessage
+	if deps.PanelConfig != nil {
+		rawScheme = deps.PanelConfig.PaddingScheme
+	}
+	scheme := parsePaddingScheme(rawScheme)
 	sum := md5.Sum([]byte(scheme))
 	return &Server{
 		deps:          deps,
@@ -226,12 +234,18 @@ func looksLikeHTTPOrH2(b []byte) bool {
 	return false
 }
 
-// anytlsStream is a bounded, deadline-aware async stream queue replacing synchronous io.Pipe()
-// so one slow/stalled substream can NEVER deadlock the entire multiplexed TLS session.
+// anytlsStream is a byte-budgeted, deadline-aware async stream queue replacing synchronous io.Pipe().
+// Strictly distinguishes clean client CloseEOF() (drains queued bytes -> io.EOF) from Abort(err)
+// (drops residual bytes -> returns non-EOF error immediately, never faking clean TCP FIN on truncation, CR-3).
 type anytlsStream struct {
 	ch           chan []byte
-	closedCh     chan struct{}
-	closeOnce    sync.Once
+	eofCh        chan struct{}
+	eofOnce      sync.Once
+	abortCh      chan struct{}
+	abortOnce    sync.Once
+	abortErrMu   sync.Mutex
+	abortErr     error
+	buffered     atomic.Int64
 	pending      []byte
 	readDeadline atomic.Int64 // unix nanos; 0 = no deadline
 	deadlineWake chan struct{}
@@ -240,7 +254,8 @@ type anytlsStream struct {
 func newAnytlsStream() *anytlsStream {
 	return &anytlsStream{
 		ch:           make(chan []byte, streamQueueCap),
-		closedCh:     make(chan struct{}),
+		eofCh:        make(chan struct{}),
+		abortCh:      make(chan struct{}),
 		deadlineWake: make(chan struct{}, 1),
 	}
 }
@@ -250,19 +265,56 @@ func (st *anytlsStream) Push(data []byte) bool {
 		return true
 	}
 	select {
-	case <-st.closedCh:
+	case <-st.abortCh:
+		return false
+	case <-st.eofCh:
 		return false
 	default:
 	}
-	select {
-	case st.ch <- data:
-		return true
-	case <-st.closedCh:
-		return false
-	default:
-		// Bounded queue full: consumer stalled -> tear down this substream without freezing sibling streams!
-		_ = st.Close()
-		return false
+
+	// Fast path when within byte budget & channel capacity
+	if st.buffered.Load()+int64(len(data)) <= streamMaxBufferedBytes {
+		select {
+		case st.ch <- data:
+			st.buffered.Add(int64(len(data)))
+			return true
+		case <-st.abortCh:
+			return false
+		case <-st.eofCh:
+			return false
+		default:
+		}
+	}
+
+	// Brief bounded backpressure so normal uploads during DialTCP / speed-limit / DNS never prematurely abort!
+	timer := time.NewTimer(streamPushBackpressure)
+	defer timer.Stop()
+	for {
+		if st.buffered.Load()+int64(len(data)) <= streamMaxBufferedBytes {
+			select {
+			case st.ch <- data:
+				st.buffered.Add(int64(len(data)))
+				return true
+			case <-st.abortCh:
+				return false
+			case <-st.eofCh:
+				return false
+			case <-timer.C:
+				st.Abort(errStreamAborted)
+				return false
+			}
+		}
+		select {
+		case <-st.abortCh:
+			return false
+		case <-st.eofCh:
+			return false
+		case <-timer.C:
+			st.Abort(errStreamAborted)
+			return false
+		default:
+			time.Sleep(time.Millisecond)
+		}
 	}
 }
 
@@ -279,17 +331,42 @@ func (st *anytlsStream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+func (st *anytlsStream) getAbortErr() error {
+	st.abortErrMu.Lock()
+	err := st.abortErr
+	st.abortErrMu.Unlock()
+	if err == nil {
+		return errStreamAborted
+	}
+	return err
+}
+
 func (st *anytlsStream) Read(p []byte) (int, error) {
+	// Abort takes immediate precedence over buffered data so truncated streams NEVER masquerade as clean EOF!
+	select {
+	case <-st.abortCh:
+		return 0, st.getAbortErr()
+	default:
+	}
+
 	if len(st.pending) > 0 {
 		n := copy(p, st.pending)
 		st.pending = st.pending[n:]
+		st.buffered.Add(-int64(n))
 		return n, nil
 	}
 	for {
-		// Drain buffered data before returning EOF so FIN after PSH delivers all queued bytes!
+		select {
+		case <-st.abortCh:
+			return 0, st.getAbortErr()
+		default:
+		}
+
+		// Drain buffered data before returning clean EOF so FIN after PSH delivers all queued bytes!
 		select {
 		case chunk := <-st.ch:
 			n := copy(p, chunk)
+			st.buffered.Add(-int64(n))
 			if n < len(chunk) {
 				st.pending = chunk[n:]
 			}
@@ -310,23 +387,31 @@ func (st *anytlsStream) Read(p []byte) (int, error) {
 		}
 
 		select {
+		case <-st.abortCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, st.getAbortErr()
 		case chunk := <-st.ch:
 			if timer != nil {
 				timer.Stop()
 			}
 			n := copy(p, chunk)
+			st.buffered.Add(-int64(n))
 			if n < len(chunk) {
 				st.pending = chunk[n:]
 			}
 			return n, nil
-		case <-st.closedCh:
+		case <-st.eofCh:
 			if timer != nil {
 				timer.Stop()
 			}
-			// Final drain check before EOF
 			select {
+			case <-st.abortCh:
+				return 0, st.getAbortErr()
 			case chunk := <-st.ch:
 				n := copy(p, chunk)
+				st.buffered.Add(-int64(n))
 				if n < len(chunk) {
 					st.pending = chunk[n:]
 				}
@@ -344,10 +429,26 @@ func (st *anytlsStream) Read(p []byte) (int, error) {
 	}
 }
 
-func (st *anytlsStream) Close() error {
-	st.closeOnce.Do(func() {
-		close(st.closedCh)
+// CloseEOF signals a normal client-initiated cmdFIN; queued bytes are still delivered before io.EOF.
+func (st *anytlsStream) CloseEOF() {
+	st.eofOnce.Do(func() {
+		close(st.eofCh)
 	})
+}
+
+// Abort immediately terminates the stream with a non-EOF error (overflow, eviction, target error).
+func (st *anytlsStream) Abort(err error) {
+	st.abortOnce.Do(func() {
+		st.abortErrMu.Lock()
+		st.abortErr = err
+		st.abortErrMu.Unlock()
+		close(st.abortCh)
+	})
+}
+
+// Close satisfies io.Closer for Limiter eviction -> hard Abort so targetConn closes immediately.
+func (st *anytlsStream) Close() error {
+	st.Abort(net.ErrClosed)
 	return nil
 }
 
@@ -387,9 +488,11 @@ func (s *Server) handleSession(ctx context.Context, raw net.Conn) {
 	defer tlsConn.Close()
 
 	// Single-Read fast HTTP/H2 fallback: eliminates 10s Peek(34) cliff & bufio.Reader timeout poisoning!
+	// Check total >= 34 BEFORE rerr != nil so coalesced (n>0, io.EOF) never leaks valid hashes to fallback (CR-5)!
 	_ = tlsConn.SetDeadline(time.Now().Add(hsTimeout))
 	var initBuf [4096]byte
 	total := 0
+	eofAfterInit := false
 	for total < 34 {
 		n, rerr := tlsConn.Read(initBuf[total:])
 		if n > 0 {
@@ -398,6 +501,12 @@ func (s *Server) handleSession(ctx context.Context, raw net.Conn) {
 				s.serveFallback(ctx, tlsConn, initBuf[:total])
 				return
 			}
+		}
+		if total >= 34 {
+			if errors.Is(rerr, io.EOF) {
+				eofAfterInit = true
+			}
+			break
 		}
 		if rerr != nil {
 			if total > 0 && s.deps.NodeConfig.FallbackAddr != "" {
@@ -418,9 +527,13 @@ func (s *Server) handleSession(ctx context.Context, raw net.Conn) {
 	}
 
 	pad0Len := int(binary.BigEndian.Uint16(initBuf[32:34]))
-	var bodyReader io.Reader = tlsConn
-	if total > 34 {
+	var bodyReader io.Reader
+	if eofAfterInit {
+		bodyReader = bytes.NewReader(initBuf[34:total])
+	} else if total > 34 {
 		bodyReader = io.MultiReader(bytes.NewReader(initBuf[34:total]), tlsConn)
+	} else {
+		bodyReader = tlsConn
 	}
 	br := bufio.NewReaderSize(bodyReader, 8192)
 	if pad0Len > 0 {
@@ -556,7 +669,7 @@ func (s *Server) handleSession(ctx context.Context, raw net.Conn) {
 			}
 			streamsMu.Unlock()
 			if st != nil {
-				_ = st.Close()
+				st.CloseEOF()
 			}
 		}
 	}
@@ -573,6 +686,12 @@ func (s *Server) handleStream(
 	handle *limiter.UserHandle,
 	clientVer int,
 ) {
+	var finOnce sync.Once
+	sendFIN := func() {
+		finOnce.Do(func() {
+			_ = writeFrame(sessConn, writeMu, cmdFIN, sid, nil)
+		})
+	}
 	defer protocol.RecoverConn(s.deps.Logger, "anytls-stream")
 	defer handle.Release()
 	defer func() {
@@ -581,8 +700,8 @@ func (s *Server) handleStream(
 			delete(streams, sid)
 		}
 		streamsMu.Unlock()
-		_ = st.Close()
-		_ = writeFrame(sessConn, writeMu, cmdFIN, sid, nil)
+		st.Abort(io.ErrClosedPipe)
+		sendFIN()
 	}()
 
 	hsTimeout := s.deps.HandshakeTimeout
@@ -645,7 +764,10 @@ func (s *Server) handleStream(
 		writeTimeout = 60 * time.Second
 	}
 
-	var wg sync.WaitGroup
+	var (
+		wg        sync.WaitGroup
+		clientFIN atomic.Bool
+	)
 	wg.Add(2)
 
 	// Client stream -> Target TCP (with multi-chunk reassembly first-payload sniffing)
@@ -671,6 +793,7 @@ func (s *Server) handleStream(
 					}
 					if err := s.deps.Dialer.InspectFirstPayload(sniffAcc); err != nil {
 						_ = targetConn.Close()
+						st.Abort(err)
 						return
 					}
 					if len(sniffAcc) >= audit.MaxSniffBytes || !audit.NeedsMoreSniffBytes(sniffAcc) {
@@ -680,19 +803,32 @@ func (s *Server) handleStream(
 				}
 				if wErr := handle.RecordUpload(ctx, n); wErr != nil {
 					_ = targetConn.Close()
+					st.Abort(wErr)
 					return
 				}
 				_ = targetConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 				if _, wErr := targetConn.Write(buf[:n]); wErr != nil {
+					_ = targetConn.Close()
+					st.Abort(wErr)
 					return
 				}
 			}
 			if rErr != nil {
-				break
+				// ONLY half-close TCP cleanly on genuine client cmdFIN (io.EOF); abort hard on overflow/eviction (CR-3)!
+				if errors.Is(rErr, io.EOF) {
+					clientFIN.Store(true)
+					if tc, ok := targetConn.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+					// Cap lingering target response read after client FIN so abandoned streams don't linger 5m (M-11).
+					if idle == 0 || idle > 15*time.Second {
+						_ = targetConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+					}
+				} else {
+					_ = targetConn.Close()
+				}
+				return
 			}
-		}
-		if tc, ok := targetConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
 		}
 	}()
 
@@ -701,19 +837,37 @@ func (s *Server) handleStream(
 		defer wg.Done()
 		buf := make([]byte, 16*1024)
 		for {
-			if idle > 0 {
-				_ = targetConn.SetReadDeadline(time.Now().Add(idle))
+			rdIdle := idle
+			if clientFIN.Load() && (rdIdle == 0 || rdIdle > 15*time.Second) {
+				rdIdle = 15 * time.Second
+			}
+			if rdIdle > 0 {
+				_ = targetConn.SetReadDeadline(time.Now().Add(rdIdle))
 			}
 			n, rErr := targetConn.Read(buf)
 			if n > 0 {
 				if wErr := handle.RecordDownload(ctx, n); wErr != nil {
+					_ = targetConn.Close()
+					st.Abort(wErr)
+					sendFIN()
 					return
 				}
 				if wErr := writeFrame(sessConn, writeMu, cmdPSH, sid, buf[:n]); wErr != nil {
+					_ = targetConn.Close()
+					st.Abort(wErr)
+					sendFIN()
 					return
 				}
 			}
 			if rErr != nil {
+				// Immediately emit cmdFIN when target closes so client sees EOF instead of hanging 5 minutes (CR-3)!
+				sendFIN()
+				if errors.Is(rErr, io.EOF) {
+					// Short grace window for client cmdFIN, avoiding 5-minute goroutine/slot pin.
+					_ = st.SetReadDeadline(time.Now().Add(2 * time.Second))
+				} else {
+					st.Abort(rErr)
+				}
 				return
 			}
 		}
@@ -810,8 +964,10 @@ func (s *Server) handleUoTV2(
 		return
 	}
 	isConnect := isConnByte[0] != 0
-	// Per UoT v2 spec, the initial Destination MUST ALWAYS be read regardless of isConnect!
-	initialDst, err := ReadUoTV2Addr(st)
+	// Per official SagerNet/sing uot/protocol.go ReadRequest: the stream header's Initial Destination
+	// ALWAYS uses RFC 1928 SocksaddrSerializer (0x01=IPv4, 0x03=Domain, 0x04=IPv6), whereas per-packet
+	// addresses below use uot.AddrParser (0x00=IPv4, 0x01=IPv6, 0x02=Domain) (CR-1)!
+	initialDst, err := protocol.ReadSocks5AddrAllowZeroPort(st)
 	_ = st.SetReadDeadline(time.Time{})
 	if err != nil {
 		return

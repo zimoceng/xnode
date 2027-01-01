@@ -45,23 +45,19 @@ func NeedsMoreSniffBytes(data []byte) bool {
 		return true
 	}
 
-	// Could be fragmented TLS ClientHello (starts with 0x16, or 0x16 0x03...)
+	// Could be fragmented TLS ClientHello (handles multi-record 0x16 including recLen <= 3!).
 	if data[0] == 0x16 {
-		if len(data) < 5 {
+		hs, complete, trailingPartial := reassembleTLSHandshake(data)
+		if trailingPartial || !complete {
 			return true
 		}
-		if data[1] == 0x03 {
-			// Need full ClientHello handshake body (which may span multiple 0x16 TLS records).
-			recLen := int(binary.BigEndian.Uint16(data[3:5]))
-			if len(data) < 5+recLen {
+		if len(hs) < 4 {
+			return true
+		}
+		if hs[0] == 0x01 {
+			hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+			if len(hs) < 4+hsLen {
 				return true
-			}
-			// Check handshake length if available
-			if len(data) >= 9 && data[5] == 0x01 {
-				hsLen := int(data[6])<<16 | int(data[7])<<8 | int(data[8])
-				if len(data) < 9+hsLen {
-					return true
-				}
 			}
 		}
 		return false
@@ -116,15 +112,31 @@ func ReadSniffBufferWithPrefix(r io.Reader, prefix []byte) ([]byte, error) {
 	return buf, nil
 }
 
-// sniffTLSSNI reassembles consecutive TLS handshake (0x16) records and extracts extension 0x0000 (SNI).
-func sniffTLSSNI(b []byte) string {
-	if len(b) < 9 || b[0] != 0x16 || b[1] != 0x03 {
-		return ""
+// reassembleTLSHandshake extracts and concatenates payload bytes from consecutive TLS
+// handshake (0x16) records, reporting whether a full handshake header/body is present
+// and whether a trailing record header or body is still incomplete.
+func reassembleTLSHandshake(b []byte) (hs []byte, complete bool, trailingPartial bool) {
+	if len(b) == 0 || b[0] != 0x16 {
+		return nil, false, false
 	}
-	// Reassemble consecutive 0x16 handshake records (handles multi-record fragmented ClientHello!)
-	var hs []byte
+	if len(b) < 5 {
+		return nil, false, true
+	}
+	if b[1] != 0x03 {
+		return nil, true, false
+	}
+
 	offset := 0
-	for offset+5 <= len(b) && b[offset] == 0x16 && b[offset+1] == 0x03 {
+	for offset < len(b) {
+		if len(b)-offset < 5 {
+			if b[offset] == 0x16 {
+				trailingPartial = true
+			}
+			break
+		}
+		if b[offset] != 0x16 || b[offset+1] != 0x03 {
+			break
+		}
 		recLen := int(binary.BigEndian.Uint16(b[offset+3 : offset+5]))
 		if recLen <= 0 || recLen > 16384 {
 			break
@@ -132,8 +144,8 @@ func sniffTLSSNI(b []byte) string {
 		start := offset + 5
 		end := start + recLen
 		if end > len(b) {
-			// Partial final record — still append available bytes for prefix SNI extraction
 			hs = append(hs, b[start:]...)
+			trailingPartial = true
 			break
 		}
 		hs = append(hs, b[start:end]...)
@@ -142,6 +154,25 @@ func sniffTLSSNI(b []byte) string {
 			break
 		}
 	}
+
+	if len(hs) >= 4 && hs[0] == 0x01 {
+		hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+		if len(hs) >= 4+hsLen {
+			complete = true
+		}
+	} else if len(hs) >= 4 && hs[0] != 0x01 {
+		// Non-ClientHello handshake message: no need to keep buffering.
+		complete = true
+	}
+	return hs, complete, trailingPartial
+}
+
+// sniffTLSSNI reassembles consecutive TLS handshake (0x16) records and extracts extension 0x0000 (SNI).
+func sniffTLSSNI(b []byte) string {
+	if len(b) < 9 || b[0] != 0x16 || b[1] != 0x03 {
+		return ""
+	}
+	hs, _, _ := reassembleTLSHandshake(b)
 
 	if len(hs) < 39 || hs[0] != 0x01 { // HandshakeType ClientHello = 1
 		return ""
@@ -232,6 +263,15 @@ func sniffHTTPHost(b []byte) string {
 		limit = MaxSniffBytes
 	}
 	raw := strings.ReplaceAll(string(b[:limit]), "\r\n", "\n")
+	// Ignore any incomplete trailing line not yet terminated by '\n' (unless buffer hit MaxSniffBytes),
+	// preventing 1-byte HTTP splits like "Host: s" from prematurely terminating ReadSniffBuffer (CR-6)!
+	if len(b) < MaxSniffBytes {
+		lastNL := strings.LastIndexByte(raw, '\n')
+		if lastNL < 0 {
+			return ""
+		}
+		raw = raw[:lastNL]
+	}
 	lines := strings.Split(raw, "\n")
 	if len(lines) == 0 {
 		return ""

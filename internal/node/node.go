@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,7 +120,7 @@ func New(nc config.NodeConfig, shared SharedDeps) (*Node, error) {
 	}
 
 	cacheMaxAge := shared.CacheMaxAge
-	if cacheMaxAge == 0 {
+	if cacheMaxAge < 0 {
 		cacheMaxAge = 24 * time.Hour
 	}
 
@@ -317,14 +319,44 @@ func buildProtocolServer(nodeType string, deps protocol.Deps) (protocol.Server, 
 	}
 }
 
-// applyPanelRoutes merges panel-pushed UniProxy block routes alongside global config audit rules.
+// applyPanelRoutes merges panel-pushed UniProxy block routes alongside global config audit rules,
+// supporting V2Ray prefixes, Clash CSV (DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/IP-CIDR),
+// bare V2Board/Xboard regexes, and literal IP/CIDR entries wired into IPFilter (M-6).
 // Uses NewDomainMatcherLenient so one unsupported PCRE regex never voids valid block rules!
 func (n *Node) applyPanelRoutes(routes []panel.RouteRule) {
 	if len(routes) == 0 {
 		n.dialer.SetPanelAuditDomain(nil)
+		n.ipFilter.SetExtraBlocked(nil)
 		return
 	}
-	var blockDomains, blockSuffixes, blockKeywords, blockRegex []string
+	var (
+		blockDomains  []string
+		blockSuffixes []string
+		blockKeywords []string
+		blockRegex    []string
+		extraCIDRs    []netip.Prefix
+	)
+	addIPOrCIDR := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return false
+		}
+		if p, err := netip.ParsePrefix(raw); err == nil {
+			extraCIDRs = append(extraCIDRs, p.Masked())
+			return true
+		}
+		if a, err := netip.ParseAddr(raw); err == nil {
+			a = a.Unmap()
+			bits := 128
+			if a.Is4() {
+				bits = 32
+			}
+			extraCIDRs = append(extraCIDRs, netip.PrefixFrom(a, bits))
+			return true
+		}
+		return false
+	}
+
 	for _, r := range routes {
 		if !strings.EqualFold(strings.TrimSpace(r.Action), "block") {
 			continue
@@ -334,6 +366,33 @@ func (n *Node) applyPanelRoutes(routes []panel.RouteRule) {
 			if m == "" {
 				continue
 			}
+			// 1. Handle Clash CSV style: TYPE,VALUE[,POLICY]
+			if kindRaw, rest, ok := strings.Cut(m, ","); ok {
+				kind := strings.ToUpper(strings.TrimSpace(kindRaw))
+				switch kind {
+				case "DOMAIN":
+					val, _, _ := strings.Cut(rest, ",")
+					blockDomains = append(blockDomains, strings.Trim(strings.TrimSpace(val), `"'`))
+					continue
+				case "DOMAIN-SUFFIX":
+					val, _, _ := strings.Cut(rest, ",")
+					blockSuffixes = append(blockSuffixes, strings.TrimPrefix(strings.Trim(strings.TrimSpace(val), `"'`), "*."))
+					continue
+				case "DOMAIN-KEYWORD":
+					val, _, _ := strings.Cut(rest, ",")
+					blockKeywords = append(blockKeywords, strings.Trim(strings.TrimSpace(val), `"'`))
+					continue
+				case "DOMAIN-REGEX":
+					blockRegex = append(blockRegex, audit.StripClashRegexPolicy(rest))
+					continue
+				case "IP-CIDR", "IP-CIDR6":
+					val, _, _ := strings.Cut(rest, ",")
+					_ = addIPOrCIDR(strings.Trim(strings.TrimSpace(val), `"'`))
+					continue
+				}
+			}
+
+			// 2. Handle V2Ray/Xray prefixes and literal IP/CIDR
 			low := strings.ToLower(m)
 			switch {
 			case strings.HasPrefix(low, "regexp:"):
@@ -344,11 +403,19 @@ func (n *Node) applyPanelRoutes(routes []panel.RouteRule) {
 				blockSuffixes = append(blockSuffixes, strings.TrimPrefix(strings.TrimSpace(m[7:]), "*."))
 			case strings.HasPrefix(low, "keyword:"):
 				blockKeywords = append(blockKeywords, strings.TrimSpace(m[8:]))
+			case addIPOrCIDR(m):
+				// Added to extraCIDRs for IPFilter enforcement
+			case looksLikeBareRegex(m):
+				// V2Board / Xboard panels frequently push bare regexes without "regexp:" prefix (M-6).
+				blockRegex = append(blockRegex, m)
 			default:
 				blockSuffixes = append(blockSuffixes, strings.TrimPrefix(m, "*."))
 			}
 		}
 	}
+
+	n.ipFilter.SetExtraBlocked(extraCIDRs)
+
 	if len(blockDomains) == 0 && len(blockSuffixes) == 0 && len(blockKeywords) == 0 && len(blockRegex) == 0 {
 		n.dialer.SetPanelAuditDomain(nil)
 		return
@@ -369,11 +436,22 @@ func (n *Node) applyPanelRoutes(routes []panel.RouteRule) {
 	n.dialer.SetPanelAuditDomain(m)
 }
 
+func looksLikeBareRegex(s string) bool {
+	if strings.HasPrefix(s, "*.") || strings.HasPrefix(s, "+.") {
+		s = s[2:]
+	}
+	return strings.ContainsAny(s, `^$()[]\+?|*`)
+}
+
 // loadInitialState tries the panel with short exponential backoff+jitter; if a local disk
 // snapshot exists and panel fails, cold-starts immediately from cache so outages never block boot!
-// Caches fetchedCfg across retries so a subsequent FetchUsers retry NEVER deadlocks on HTTP 304!
+// Caches fetchedCfg across retries so a subsequent FetchUsers retry NEVER deadlocks on HTTP 304,
+// and resets Config ETag when falling back to cache so subsequent syncOnce is never stuck on 304 (M-1).
 func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []panel.User, bool, error) {
 	cachedSnap, cacheErr := n.cache.Load()
+	if cacheErr != nil && !errors.Is(cacheErr, os.ErrNotExist) {
+		n.logger.Warn("local snapshot cache unusable (will require live panel boot)", "err", cacheErr)
+	}
 	hasCache := cacheErr == nil && cachedSnap != nil && cachedSnap.Config != nil
 
 	maxFastAttempts := 2
@@ -403,6 +481,8 @@ func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []p
 			return nil, nil, false, ctx.Err()
 		}
 		if hasCache && attempt >= maxFastAttempts {
+			// Clear ETag remembered during a partial FetchConfig success so syncOnce pulls live config!
+			n.panelClient.ResetConfigETag()
 			return cachedSnap.Config, cachedSnap.Users, true, nil
 		}
 		n.logger.Warn("initial panel fetch failed, retrying", "attempt", attempt, "err", cErr)
@@ -428,7 +508,10 @@ func (n *Node) syncLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n.syncOnce(ctx)
+			func() {
+				defer protocol.RecoverConn(n.logger, "node-sync")
+				n.syncOnce(ctx)
+			}()
 		}
 	}
 }
@@ -452,12 +535,20 @@ func (n *Node) syncOnce(ctx context.Context) {
 	}
 
 	if n.cfg.EnforceDeviceLim != nil && *n.cfg.EnforceDeviceLim {
-		if aliveList, err := n.panelClient.FetchAliveList(ctx); err == nil {
+		if aliveList, err := n.panelClient.FetchAliveList(ctx); err != nil {
+			if ctx.Err() == nil {
+				n.logger.Warn("poll alive list failed", "err", err)
+			}
+		} else {
 			n.limiter.UpdateRemoteAlive(aliveList)
 		}
 	}
 
-	if nodeCfg, err := n.panelClient.FetchConfig(ctx); err == nil && nodeCfg != nil {
+	if nodeCfg, err := n.panelClient.FetchConfig(ctx); err != nil {
+		if !errors.Is(err, panel.ErrNotModified) && ctx.Err() == nil {
+			n.logger.Warn("poll node config failed", "err", err)
+		}
+	} else if nodeCfg != nil {
 		n.mu.Lock()
 		n.lastCfg = nodeCfg
 		srv := n.srv
@@ -485,10 +576,13 @@ func (n *Node) reportLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// Use an independent short timeout so shutdown never aborts an in-flight /push mid-HTTP-response!
-			pushCtx, pushCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			n.flushReport(pushCtx)
-			pushCancel()
+			func() {
+				defer protocol.RecoverConn(n.logger, "node-report")
+				// Use an independent short timeout so shutdown never aborts an in-flight /push mid-HTTP-response!
+				pushCtx, pushCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer pushCancel()
+				n.flushReport(pushCtx)
+			}()
 		}
 	}
 }
@@ -498,7 +592,7 @@ func (n *Node) flushReport(ctx context.Context) {
 	defer n.reportMu.Unlock()
 
 	drained := n.limiter.DrainTraffic()
-	alive, onlineUsers := n.limiter.SnapshotAlive(n.cfg.NodeID)
+	alive, selfCounts, onlineUsers := n.limiter.SnapshotAlivePending(n.cfg.NodeID)
 
 	n.mu.Lock()
 	merged := make(map[int][2]int64, len(n.pendingPush)+len(drained))
@@ -512,6 +606,7 @@ func (n *Node) flushReport(ctx context.Context) {
 	n.mu.Unlock()
 
 	if len(merged) == 0 && len(alive) == 0 {
+		n.limiter.ConfirmAliveReported(selfCounts)
 		return
 	}
 
@@ -528,6 +623,10 @@ func (n *Node) flushReport(ctx context.Context) {
 		if sErr := n.cache.SavePendingTraffic(merged); sErr != nil {
 			n.logger.Warn("persist pending traffic delta failed", "err", sErr)
 		}
+		// Only confirm alive self-counts if /alive actually succeeded despite /push failure.
+		if outcome.AliveErr == nil && outcome.Err == nil {
+			n.limiter.ConfirmAliveReported(selfCounts)
+		}
 		return
 	}
 
@@ -536,7 +635,14 @@ func (n *Node) flushReport(ctx context.Context) {
 	n.pendingPush = make(map[int][2]int64)
 	n.mu.Unlock()
 	if len(merged) > 0 {
-		_ = n.cache.SavePendingTraffic(nil)
+		if clrErr := n.cache.SavePendingTraffic(nil); clrErr != nil {
+			n.logger.Warn("clear persisted pending traffic file failed", "err", clrErr)
+		}
+	}
+
+	// Commit local IP self-counts ONLY when /alive succeeded so a failed /alive never causes false self-lock (M-8).
+	if outcome.AliveErr == nil && outcome.Err == nil {
+		n.limiter.ConfirmAliveReported(selfCounts)
 	}
 
 	if outcome.AliveErr != nil && ctx.Err() == nil {

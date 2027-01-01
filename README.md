@@ -26,6 +26,18 @@
 
 ## 快速安装
 
+**推荐（生产环境 — 锁定不可变 Release Tag 并先校验 `sha256sums.txt`）：**
+
+```bash
+TAG="v1.1.1"
+curl -fsSLO "https://github.com/zimoceng/xnode/releases/download/${TAG}/install.sh"
+curl -fsSLO "https://github.com/zimoceng/xnode/releases/download/${TAG}/sha256sums.txt"
+grep ' install\.sh$' sha256sums.txt | sha256sum -c -
+bash install.sh --version "${TAG}"
+```
+
+**快捷体验（自动解析最新 Release Tag 并强制 Fail-Closed 校验二进制与 `xnode.sh` SHA-256）：**
+
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/zimoceng/xnode/main/scripts/install.sh)
 ```

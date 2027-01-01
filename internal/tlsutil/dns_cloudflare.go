@@ -127,8 +127,18 @@ func (c *CloudflareDNS) Present(ctx context.Context, fqdn, value string) (func(c
 	cleanup := func(cleanCtx context.Context) error {
 		var delResp struct {
 			Success bool `json:"success"`
+			Errors  []struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"errors"`
 		}
-		return c.doJSON(cleanCtx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+recordID, nil, &delResp)
+		if err := c.doJSON(cleanCtx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+recordID, nil, &delResp); err != nil {
+			return err
+		}
+		if !delResp.Success {
+			return fmt.Errorf("cloudflare delete TXT %s returned success=false: %+v", recordID, delResp.Errors)
+		}
+		return nil
 	}
 	return cleanup, nil
 }

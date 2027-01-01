@@ -316,16 +316,34 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		transport.DialContext = dialer.DialContext
 	}
 
+	canonicalHostPort := func(u *url.URL) string {
+		h := strings.ToLower(u.Hostname())
+		p := u.Port()
+		if p == "" {
+			if strings.EqualFold(u.Scheme, "https") {
+				p = "443"
+			} else {
+				p = "80"
+			}
+		}
+		return net.JoinHostPort(h, p)
+	}
+	wantOrigin := canonicalHostPort(parsed)
+
 	httpCli := &http.Client{
 		Transport: transport,
 		Timeout:   opts.HTTPTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			// Prevent leaking panel_token query param across hosts or HTTPS->HTTP downgrades (P2-8).
+			// Prevent leaking panel_token across origins/ports, HTTPS->HTTP downgrades, AND
+			// block ANY POST redirect (e.g. WAF 302 to /login converting POST /push to GET 200 HTML, H-6!).
 			if len(via) >= 3 {
 				return errors.New("stopped after 3 redirects")
 			}
-			if !strings.EqualFold(req.URL.Hostname(), targetHost) {
-				return errors.New("refusing cross-origin panel redirect")
+			if len(via) > 0 && via[0].Method != http.MethodGet && via[0].Method != http.MethodHead {
+				return fmt.Errorf("refusing redirect on %s request", via[0].Method)
+			}
+			if canonicalHostPort(req.URL) != wantOrigin {
+				return errors.New("refusing cross-origin/cross-port panel redirect")
 			}
 			if strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
 				return errors.New("refusing HTTPS->HTTP panel redirect downgrade")
@@ -342,8 +360,23 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}, nil
 }
 
-// sanitizeHTTPError strips query strings (especially panel_token) from *url.Error so secrets
-// can NEVER leak into journald logs or xnode report output (P1-1).
+// ResetConfigETag clears the cached config ETag (used if boot falls back to an older disk snapshot, M-1).
+func (c *Client) ResetConfigETag() {
+	c.mu.Lock()
+	c.configETag = ""
+	c.mu.Unlock()
+}
+
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// sanitizeHTTPError strips query strings (especially panel_token) from *url.Error while preserving
+// error unwrapping (errors.Is/errors.As) and guarding nil ue.Err (P1-1, M-15).
 func (c *Client) sanitizeHTTPError(err error) error {
 	if err == nil {
 		return nil
@@ -358,9 +391,19 @@ func (c *Client) sanitizeHTTPError(err error) error {
 		} else if idx := strings.IndexByte(safeURL, '?'); idx >= 0 {
 			safeURL = safeURL[:idx]
 		}
-		return fmt.Errorf("%s %s: %v", ue.Op, safeURL, c.redactToken(ue.Err.Error()))
+		causeStr := "unknown error"
+		if ue.Err != nil {
+			causeStr = c.redactToken(ue.Err.Error())
+		}
+		return &redactedError{
+			msg:   fmt.Sprintf("%s %s: %s", ue.Op, safeURL, causeStr),
+			cause: ue.Err,
+		}
 	}
-	return errors.New(c.redactToken(err.Error()))
+	return &redactedError{
+		msg:   c.redactToken(err.Error()),
+		cause: err,
+	}
 }
 
 func (c *Client) redactToken(s string) string {
@@ -647,7 +690,20 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, payload any) err
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &httpStatusError{code: resp.StatusCode, body: c.redactToken(snippet(body))}
 	}
+	// Reject unexpected HTML responses (e.g. WAF/login challenge returning 200 OK) so traffic is never silently dropped (H-6).
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	trimmedBody := bytes.TrimSpace(body)
+	if strings.Contains(ct, "text/html") || bytes.HasPrefix(bytes.ToLower(trimmedBody), []byte("<!doctype html")) || bytes.HasPrefix(bytes.ToLower(trimmedBody), []byte("<html")) {
+		return fmt.Errorf("unexpected HTML response on %s (HTTP %d)", endpointNoQuery(endpoint), resp.StatusCode)
+	}
 	return nil
+}
+
+func endpointNoQuery(ep string) string {
+	if idx := strings.IndexByte(ep, '?'); idx >= 0 {
+		return ep[:idx]
+	}
+	return ep
 }
 
 func snippet(b []byte) string {

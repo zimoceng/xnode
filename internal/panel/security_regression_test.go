@@ -3,8 +3,10 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -141,5 +143,105 @@ func TestSnapshotStoreHMACExpiryAndPendingTraffic(t *testing.T) {
 	got2, err := store.LoadPendingTraffic()
 	if err != nil || len(got2) != 0 {
 		t.Fatalf("expected cleared pending traffic to be empty, got=%+v err=%v", got2, err)
+	}
+
+	// M-3: Cross-node HMAC isolation (same panelURL & token, different nodeID MUST NOT verify!)
+	storeNode2 := NewSnapshotStore(dir, "https://panel.test", "vless", 10, "hmac-secret-key", time.Hour)
+	_ = store.Save(cfg, users)
+	rawNode1, _ := os.ReadFile(store.path)
+	_ = os.WriteFile(storeNode2.path, rawNode1, 0600)
+	if _, err := storeNode2.Load(); err == nil {
+		t.Fatalf("M-3 REGRESSION: node 9 snapshot verified under node 10 HMAC key!")
+	}
+
+	// M-3: Zero SavedAt timestamp MUST be rejected when maxAge > 0!
+	zeroSnap, _ := json.Marshal(&Snapshot{Config: cfg, Users: users})
+	zeroEnv, _ := json.Marshal(&signedEnvelope{Payload: zeroSnap, MAC: signWith(store.snapKey, zeroSnap)})
+	_ = os.WriteFile(store.path, zeroEnv, 0600)
+	if _, err := store.Load(); !errors.Is(err, ErrSnapshotExpired) {
+		t.Fatalf("M-3 REGRESSION: SavedAt.IsZero() must be rejected when maxAge > 0, got %v", err)
+	}
+
+	// M-3: maxAge == 0 explicitly disables TTL expiration!
+	noExpireStore := NewSnapshotStore(dir, "https://panel.test", "vless", 9, "hmac-secret-key", 0)
+	if _, err := noExpireStore.Load(); err != nil {
+		t.Fatalf("M-3: maxAge==0 should disable TTL expiration, got %v", err)
+	}
+}
+
+// H-6 & M-15: Block POST redirects, reject HTML 200 on POST, block cross-port GET redirects,
+// and keep sanitizeHTTPError nil-safe while preserving errors.Is error wrapping!
+func TestH6AndM15_RedirectHardeningHTMLRejectionAndErrorWrapping(t *testing.T) {
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"server_port":443}`))
+	}))
+	defer otherSrv.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/server/UniProxy/push":
+			if r.Header.Get("X-Test-HTML") == "1" {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte("<html><body>WAF Login</body></html>"))
+				return
+			}
+			// Simulate WAF redirecting POST /push -> /login (302)
+			http.Redirect(w, r, "/login", http.StatusFound)
+		case "/login":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>Login Page</html>"))
+		case "/api/v1/server/UniProxy/config":
+			// Cross-port redirect on same 127.0.0.1 host MUST be refused (H-6)!
+			http.Redirect(w, r, otherSrv.URL+"/config", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(ClientOptions{
+		PanelURL:   srv.URL,
+		Token:      "tok-h6",
+		NodeID:     1,
+		NodeType:   "vless",
+		ReportMode: "v1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. POST /push redirected to /login MUST fail (TrafficCommitted=false, NEVER silently drop billing!)
+	out := c.ReportDetailed(context.Background(), map[int][2]int64{1: {100, 200}}, nil)
+	if out.TrafficCommitted {
+		t.Fatalf("H-6 REGRESSION: POST /push 302 redirect to /login must NOT commit traffic!")
+	}
+
+	// 2. GET /config cross-port redirect MUST fail!
+	if _, err := c.FetchConfig(context.Background()); err == nil {
+		t.Fatalf("H-6 REGRESSION: cross-port GET redirect should be blocked!")
+	}
+
+	// 3. Direct HTML 200 on postJSON MUST be rejected!
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<!DOCTYPE html><html>WAF challenge</html>"))
+	}))
+	defer htmlSrv.Close()
+	cHTML, _ := NewClient(ClientOptions{PanelURL: htmlSrv.URL, Token: "tok", NodeID: 1, NodeType: "vless", ReportMode: "v1"})
+	if outH := cHTML.ReportDetailed(context.Background(), map[int][2]int64{1: {10, 20}}, nil); outH.TrafficCommitted {
+		t.Fatalf("H-6 REGRESSION: HTML 200 response on POST /push must NOT commit traffic!")
+	}
+
+	// 4. M-15: sanitizeHTTPError nil ue.Err safety + errors.Is preservation!
+	nilErr := c.sanitizeHTTPError(&url.Error{Op: "Get", URL: "https://panel.test/api?token=SECRET123", Err: nil})
+	if nilErr == nil || strings.Contains(nilErr.Error(), "SECRET123") {
+		t.Fatalf("M-15 REGRESSION: nil ue.Err leaked token or returned nil: %v", nilErr)
+	}
+	wrapped := c.sanitizeHTTPError(&url.Error{Op: "Post", URL: "https://panel.test/push?token=SECRET456", Err: context.DeadlineExceeded})
+	if !errors.Is(wrapped, context.DeadlineExceeded) {
+		t.Fatalf("M-15 REGRESSION: sanitizeHTTPError lost errors.Is(DeadlineExceeded) chain: %v", wrapped)
+	}
+	if strings.Contains(wrapped.Error(), "SECRET456") {
+		t.Fatalf("M-15 REGRESSION: token leaked in wrapped error: %v", wrapped)
 	}
 }

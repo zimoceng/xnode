@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -34,45 +35,52 @@ type signedEnvelope struct {
 }
 
 // SnapshotStore manages crash-safe, HMAC-authenticated 0600 JSON cache files + pending traffic deltas
-// per (panel_url, node_type, node_id) (P1-13, P1-2).
+// per (panel_url, node_type, node_id) with domain-separated keys (P1-13, P1-2, M-3).
 type SnapshotStore struct {
 	mu          sync.Mutex
 	path        string
 	pendingPath string
-	hmacKey     []byte
+	snapKey     []byte
+	pendingKey  []byte
 	maxAge      time.Duration
 }
 
 // NewSnapshotStore creates a snapshot store in cacheDir. Empty cacheDir disables persistence.
+// Pass maxAge < 0 for DefaultCacheMaxAge (24h); maxAge == 0 explicitly disables TTL expiration (M-3).
 func NewSnapshotStore(cacheDir, panelURL, nodeType string, nodeID int, hmacSecret string, maxAge time.Duration) *SnapshotStore {
 	if cacheDir == "" {
 		return &SnapshotStore{}
 	}
-	if maxAge <= 0 {
+	if maxAge < 0 {
 		maxAge = DefaultCacheMaxAge
 	}
+	nodeIDStr := strconv.Itoa(nodeID)
 	h := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d", panelURL, nodeType, nodeID)))
 	tag := hex.EncodeToString(h[:6])
-	keySum := sha256.Sum256([]byte("xiaov2b-node-cache-hmac|" + hmacSecret + "|" + panelURL))
+	// Domain-separate HMAC keys by purpose + (panelURL, nodeType, nodeID) so caches cannot be
+	// replayed across different nodes sharing the same panel_token or between snapshot/pending files (M-3).
+	snapSum := sha256.Sum256([]byte("xiaov2b-node-cache-hmac|v2|snapshot|" + hmacSecret + "|" + panelURL + "|" + nodeType + "|" + nodeIDStr))
+	pendSum := sha256.Sum256([]byte("xiaov2b-node-cache-hmac|v2|pending|" + hmacSecret + "|" + panelURL + "|" + nodeType + "|" + nodeIDStr))
 	return &SnapshotStore{
 		path:        filepath.Join(cacheDir, fmt.Sprintf("node_%s_%d_%s.json", nodeType, nodeID, tag)),
 		pendingPath: filepath.Join(cacheDir, fmt.Sprintf("pending_%s_%d_%s.json", nodeType, nodeID, tag)),
-		hmacKey:     keySum[:],
+		snapKey:     snapSum[:],
+		pendingKey:  pendSum[:],
 		maxAge:      maxAge,
 	}
 }
 
-func (s *SnapshotStore) sign(payload []byte) string {
-	mac := hmac.New(sha256.New, s.hmacKey)
+func signWith(key, payload []byte) string {
+	mac := hmac.New(sha256.New, key)
 	mac.Write(payload)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (s *SnapshotStore) verify(payload []byte, gotMAC string) bool {
-	if len(s.hmacKey) == 0 || gotMAC == "" {
+func verifyWith(key, payload []byte, gotMAC string) bool {
+	if len(key) == 0 || gotMAC == "" {
 		return false
 	}
-	expected := s.sign(payload)
+	expected := signWith(key, payload)
 	return hmac.Equal([]byte(expected), []byte(gotMAC))
 }
 
@@ -95,7 +103,7 @@ func (s *SnapshotStore) Save(cfg *NodeConfigResp, users []User) error {
 	}
 	env := signedEnvelope{
 		Payload: payload,
-		MAC:     s.sign(payload),
+		MAC:     signWith(s.snapKey, payload),
 	}
 	raw, err := json.Marshal(&env)
 	if err != nil {
@@ -104,7 +112,7 @@ func (s *SnapshotStore) Save(cfg *NodeConfigResp, users []User) error {
 	return atomicWriteFsync(s.path, raw, 0o600)
 }
 
-// Load reads and verifies the last persisted snapshot (enforcing HMAC and maxAge expiration, P1-13).
+// Load reads and verifies the last persisted snapshot (enforcing HMAC and maxAge expiration, P1-13, M-3).
 func (s *SnapshotStore) Load() (*Snapshot, error) {
 	if s == nil || s.path == "" {
 		return nil, os.ErrNotExist
@@ -119,7 +127,7 @@ func (s *SnapshotStore) Load() (*Snapshot, error) {
 
 	var env signedEnvelope
 	if err := json.Unmarshal(raw, &env); err == nil && len(env.Payload) > 0 {
-		if !s.verify(env.Payload, env.MAC) {
+		if !verifyWith(s.snapKey, env.Payload, env.MAC) {
 			return nil, ErrSnapshotTampered
 		}
 		var snap Snapshot
@@ -129,8 +137,13 @@ func (s *SnapshotStore) Load() (*Snapshot, error) {
 		if snap.Config == nil {
 			return nil, fmt.Errorf("snapshot %s missing config", s.path)
 		}
-		if s.maxAge > 0 && !snap.SavedAt.IsZero() && time.Since(snap.SavedAt) > s.maxAge {
-			return nil, fmt.Errorf("%w (age=%s max=%s)", ErrSnapshotExpired, time.Since(snap.SavedAt).Round(time.Second), s.maxAge)
+		if s.maxAge > 0 {
+			if snap.SavedAt.IsZero() {
+				return nil, fmt.Errorf("%w (missing saved_at timestamp)", ErrSnapshotExpired)
+			}
+			if time.Since(snap.SavedAt) > s.maxAge {
+				return nil, fmt.Errorf("%w (age=%s max=%s)", ErrSnapshotExpired, time.Since(snap.SavedAt).Round(time.Second), s.maxAge)
+			}
 		}
 		return &snap, nil
 	}
@@ -159,7 +172,7 @@ func (s *SnapshotStore) SavePendingTraffic(pending map[int][2]int64) error {
 	}
 	env := signedEnvelope{
 		Payload: payload,
-		MAC:     s.sign(payload),
+		MAC:     signWith(s.pendingKey, payload),
 	}
 	raw, err := json.Marshal(&env)
 	if err != nil {
@@ -184,7 +197,7 @@ func (s *SnapshotStore) LoadPendingTraffic() (map[int][2]int64, error) {
 		return nil, err
 	}
 	var env signedEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil || len(env.Payload) == 0 || !s.verify(env.Payload, env.MAC) {
+	if err := json.Unmarshal(raw, &env); err != nil || len(env.Payload) == 0 || !verifyWith(s.pendingKey, env.Payload, env.MAC) {
 		return nil, ErrSnapshotTampered
 	}
 	out := make(map[int][2]int64)

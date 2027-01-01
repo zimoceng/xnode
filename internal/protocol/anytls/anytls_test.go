@@ -2,10 +2,20 @@ package anytls
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
 	"time"
+
+	"xiaov2b-node/internal/audit"
+	"xiaov2b-node/internal/limiter"
+	"xiaov2b-node/internal/outbound"
+	"xiaov2b-node/internal/protocol"
 )
 
 type writeCountingConn struct {
@@ -82,7 +92,8 @@ func TestUoTV2AddrCodec(t *testing.T) {
 	}
 }
 
-// P0-4: Bounded async stream queue closes stalled stream cleanly without blocking sender & honors ReadDeadline!
+// CR-3: Byte-budgeted stream queue distinguishes CloseEOF() (drain + io.EOF) vs Abort(err) (immediate non-EOF error),
+// allows large bursts up to streamQueueMaxBytes without killing healthy uploads, and honors ReadDeadline!
 func TestAnytlsStreamBoundedQueueAndDeadline(t *testing.T) {
 	st := newAnytlsStream()
 	// Verify ReadDeadline unblocks stalled handshake Read
@@ -94,13 +105,154 @@ func TestAnytlsStreamBoundedQueueAndDeadline(t *testing.T) {
 	}
 	_ = st.SetReadDeadline(time.Time{})
 
-	// Pushing > streamQueueCap chunks without reading MUST NOT block, and must tear down the stalled stream!
-	for i := 0; i < streamQueueCap; i++ {
-		if !st.Push([]byte("x")) {
-			t.Fatalf("push %d within cap should succeed", i)
+	// 1. CloseEOF drains queued bytes first and then returns io.EOF (normal cmdFIN).
+	stEOF := newAnytlsStream()
+	if !stEOF.Push([]byte("hello")) {
+		t.Fatalf("push within budget failed")
+	}
+	stEOF.CloseEOF()
+	got, err := io.ReadAll(stEOF)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("CloseEOF should drain 'hello' then EOF, got %q err=%v", string(got), err)
+	}
+
+	// 2. Abort(err) discards residual bytes and returns non-EOF error immediately (never silently triggers CloseWrite!).
+	stAbort := newAnytlsStream()
+	if !stAbort.Push([]byte("partial-data")) {
+		t.Fatalf("push failed")
+	}
+	stAbort.Abort(errors.New("stream queue overflow"))
+	n, err := stAbort.Read(buf)
+	if n != 0 || err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("Abort must return non-EOF error immediately with 0 bytes, got n=%d err=%v", n, err)
+	}
+
+	// 3. Burst > 32 small chunks succeeds cleanly (CR-3: no premature kill on 33rd frame!).
+	stBurst := newAnytlsStream()
+	for i := 0; i < 64; i++ {
+		if !stBurst.Push([]byte("chunk-ok")) {
+			t.Fatalf("push %d within 1 MiB / 256 chunk budget should succeed", i)
 		}
 	}
-	if st.Push([]byte("overflow")) {
-		t.Fatalf("push beyond streamQueueCap should fail and close stalled stream instead of deadlocking session")
+	stBurst.CloseEOF()
+	all, err := io.ReadAll(stBurst)
+	if err != nil || len(all) != 64*8 {
+		t.Fatalf("expected all 64 chunks drained cleanly, got len=%d err=%v", len(all), err)
+	}
+
+	// 4. Exceeding streamQueueMaxBytes without reader MUST abort with non-EOF error (NOT io.EOF!).
+	stOver := newAnytlsStream()
+	bigChunk := bytes.Repeat([]byte("A"), 32*1024)
+	overflowed := false
+	for i := 0; i < 64; i++ {
+		if !stOver.Push(bigChunk) {
+			overflowed = true
+			break
+		}
+	}
+	if !overflowed {
+		t.Fatalf("expected pushing >1MiB without reader to overflow")
+	}
+	if _, err := stOver.Read(buf); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("overflowed stream MUST return non-EOF abort error (never io.EOF!), got %v", err)
+	}
+}
+
+// CR-3: When upstream target sends data and immediately closes TCP (e.g. HTTP/1.0 Connection: close),
+// handleStream MUST emit cmdFIN immediately (<1s) instead of hanging for TCPIdleTimeout (5 minutes)!
+func TestCR3_TargetEarlyCloseEmitsFINImmediately(t *testing.T) {
+	// Target writes one short HTTP response and immediately closes its connection.
+	tgtLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tgtLn.Close()
+	go func() {
+		for {
+			c, err := tgtLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("HTTP/1.0 200 OK\r\n\r\nbye"))
+			}(c)
+		}
+	}()
+	tgtAddr := tgtLn.Addr().(*net.TCPAddr)
+
+	lim := limiter.NewManager(limiter.Options{MaxConns: 32, MaxConnsPerUser: 16})
+	lim.SyncUsers([]limiter.UserSpec{{ID: 1, UUID: "u-cr3"}})
+	ipf := audit.NewIPFilter(true)
+	ipf.AllowLoopback = true
+
+	srv := New(protocol.Deps{
+		Limiter:          lim,
+		Dialer:           &outbound.Dialer{IPFilter: ipf, BlockBT: true, Sniff: true, DialTimeout: 3 * time.Second},
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HandshakeTimeout: 3 * time.Second,
+		TCPIdleTimeout:   5 * time.Minute, // intentionally huge to catch 5m hang regression!
+	})
+
+	sessClient, sessServer := net.Pipe()
+	defer sessClient.Close()
+	defer sessServer.Close()
+
+	st := newAnytlsStream()
+	// Push target Socks5 address (client intentionally does NOT send cmdFIN!)
+	var dstWire bytes.Buffer
+	dstWire.WriteByte(0x01)
+	dstWire.Write(tgtAddr.IP.To4())
+	dstWire.WriteByte(byte(tgtAddr.Port >> 8))
+	dstWire.WriteByte(byte(tgtAddr.Port))
+	st.Push(dstWire.Bytes())
+
+	var writeMu, streamsMu sync.Mutex
+	streams := map[uint32]*anytlsStream{7: st}
+	h, err := lim.RegisterConn("u-cr3", "198.51.100.1:1000", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.handleStream(context.Background(), sessServer, &writeMu, 7, st, &streamsMu, streams, h, 2)
+	}()
+
+	// Read frames from sessClient until we see cmdFIN (3) — MUST arrive immediately (<1s)!
+	_ = sessClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	gotData := false
+	gotFIN := false
+	start := time.Now()
+	for !gotFIN {
+		var hdr [7]byte
+		if _, err := io.ReadFull(sessClient, hdr[:]); err != nil {
+			t.Fatalf("CR-3 REGRESSION: failed reading cmdFIN after target close: %v", err)
+		}
+		cmd := hdr[0]
+		dLen := int(binary.BigEndian.Uint16(hdr[5:7]))
+		var data []byte
+		if dLen > 0 {
+			data = make([]byte, dLen)
+			if _, err := io.ReadFull(sessClient, data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cmd == cmdPSH && bytes.Contains(data, []byte("bye")) {
+			gotData = true
+		}
+		if cmd == cmdFIN {
+			gotFIN = true
+		}
+	}
+	if !gotData || time.Since(start) > time.Second {
+		t.Fatalf("CR-3 REGRESSION: gotData=%v elapsed=%v (expected immediate cmdFIN)", gotData, time.Since(start))
+	}
+	// Stream goroutine MUST also unwind within grace window (<= 3s), NEVER 5 minutes!
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("CR-3 REGRESSION: handleStream leaked goroutine after target close!")
 	}
 }
