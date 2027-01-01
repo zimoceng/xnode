@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // P1-11: IPv6 transition ranges + zone-scoped IPv6 SSRF protection.
@@ -242,5 +243,41 @@ func TestH9AndM6_NonStandardIPv4InternalHostnamesAndDHT(t *testing.T) {
 	dhtPkt = append(dhtPkt, []byte("1:rd2:id20:abcdefghij0123456789ee")...)
 	if !IsPlaintextBT(dhtPkt) {
 		t.Fatalf("M-6 REGRESSION: DHT packet with 1:rd2:id20: past byte 96 was not blocked")
+	}
+}
+
+// H-1: Non-TLS binary streams starting with 0x16 MUST NOT stall in NeedsMoreSniffBytes / ReadSniffBuffer!
+func TestH1_NonTLSBinaryStartingWith0x16NeverBlocks(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"2B_non_tls", []byte{0x16, 0x99}},
+		{"5B_non_tls", []byte{0x16, 0xde, 0xad, 0xbe, 0xef}},
+		{"invalid_recLen_0", []byte{0x16, 0x03, 0x01, 0x00, 0x00, 0xaa}},
+		{"invalid_recLen_huge", []byte{0x16, 0x03, 0x01, 0x99, 0x99, 0xaa}},
+		{"non_tls_after_tiny_record", []byte{0x16, 0x03, 0x01, 0x00, 0x02, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}},
+	}
+	for _, tc := range cases {
+		if NeedsMoreSniffBytes(tc.data) {
+			t.Fatalf("H-1 REGRESSION (%s): NeedsMoreSniffBytes returned true for non-TLS %x", tc.name, tc.data)
+		}
+	}
+
+	// Verify ReadSniffBuffer returns immediately on live conn sending [0x16, 0xde, 0xad, 0xbe, 0xef] without closing!
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+	go func() {
+		_, _ = c.Write([]byte{0x16, 0xde, 0xad, 0xbe, 0xef})
+	}()
+	_ = s.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	start := time.Now()
+	got, err := ReadSniffBuffer(s)
+	if err != nil {
+		t.Fatalf("H-1 REGRESSION: ReadSniffBuffer stalled/failed on non-TLS 0x16 stream: err=%v elapsed=%v", err, time.Since(start))
+	}
+	if !bytes.Equal(got, []byte{0x16, 0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatalf("unexpected sniff buffer: %x", got)
 	}
 }

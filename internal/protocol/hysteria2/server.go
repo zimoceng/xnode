@@ -95,6 +95,11 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 		obfsPass = strings.TrimSpace(s.deps.PanelConfig.ObfsPassword)
 	}
 	obfsDesc := "plain-QUIC"
+	if obfsMode != "" && obfsMode != "none" && obfsMode != "salamander" {
+		cancel()
+		_ = rawUDP.Close()
+		return fmt.Errorf("unsupported hysteria2 obfs mode %q (supported: none, salamander)", obfsMode)
+	}
 	if obfsMode == "salamander" || localObfsPass != "" {
 		if obfsPass == "" {
 			cancel()
@@ -366,11 +371,22 @@ func (h *hy2Hook) Check(_ bool, _ string) bool {
 
 func (h *hy2Hook) TCP(stream hyserver.HyStream, reqAddr *string) (first []byte, retErr error) {
 	defer protocol.RecoverConn(h.s.deps.Logger, "hysteria2-hook-tcp")
-	// Bounded multi-chunk reassembly defeats 1-byte TCP splits and PQ TLS ClientHellos while
-	// keeping server-speaks-first protocols (SSH/SMTP) responsive via short 250ms timeout.
+	// Short 250ms initial deadline keeps server-speaks-first protocols (SSH/SMTP) responsive;
+	// however, if the client HAS sent bytes that look like an incomplete TLS/HTTP/BT header,
+	// extend up to HandshakeTimeout so 1-byte + 260ms pause cannot bypass BlockBT/Sniff (M-3)!
 	_ = stream.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 	var err error
 	first, err = audit.ReadSniffBuffer(stream)
+	if len(first) > 0 && audit.NeedsMoreSniffBytes(first) {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			hsTimeout := h.s.deps.HandshakeTimeout
+			if hsTimeout <= 0 {
+				hsTimeout = 5 * time.Second
+			}
+			_ = stream.SetReadDeadline(time.Now().Add(hsTimeout))
+			first, err = audit.ReadSniffBufferWithPrefix(stream, first)
+		}
+	}
 	_ = stream.SetReadDeadline(time.Time{})
 	if len(first) == 0 {
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -508,37 +524,59 @@ func (s *Server) UDP(info *hyserver.RequestInfo, reqAddr string) (uconn hyserver
 		ctx = context.Background()
 	}
 
-	// Pre-validate reqAddr (domain & SSRF) BEFORE allocating a UDP socket or reserving quota!
-	if reqAddr != "" {
-		host, portStr, err := net.SplitHostPort(reqAddr)
-		if err != nil {
-			return nil, errors.New("invalid destination")
-		}
-		if port, err := strconv.Atoi(portStr); err != nil || port <= 0 || port > 65535 {
-			return nil, errors.New("invalid destination port")
-		}
-		if _, err := s.deps.Dialer.ResolveAndCheckIP(ctx, host); err != nil {
-			return nil, errors.New("blocked destination")
-		}
-	}
-
-	pc, err := net.ListenUDP("udp", nil)
-	if err != nil {
-		return nil, errors.New("connection failed")
-	}
+	// Admit & reserve Limiter + UDP session quota BEFORE outbound DNS lookup or socket allocation (M-3)!
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	closer := &hyPreDialCloser{cancel: cancelDial}
 	clientIP := ""
 	if info.ClientAddr != nil {
 		clientIP = info.ClientAddr.String()
 	}
-	handle, err := s.deps.Limiter.RegisterConn(info.AuthID, clientIP, pc)
+	handle, err := s.deps.Limiter.RegisterConn(info.AuthID, clientIP, closer)
 	if err != nil {
-		_ = pc.Close()
+		cancelDial()
 		return nil, errors.New("connection limit exceeded")
 	}
 	if err := handle.AcquireUDPSession(); err != nil {
+		cancelDial()
 		handle.Release()
-		_ = pc.Close()
 		return nil, errors.New("udp session limit exceeded")
+	}
+
+	// Pre-validate reqAddr (domain & SSRF) under cancelable dialCtx after admission.
+	if reqAddr != "" {
+		host, portStr, err := net.SplitHostPort(reqAddr)
+		if err != nil {
+			cancelDial()
+			handle.ReleaseUDPSession()
+			handle.Release()
+			return nil, errors.New("invalid destination")
+		}
+		if port, err := strconv.Atoi(portStr); err != nil || port <= 0 || port > 65535 {
+			cancelDial()
+			handle.ReleaseUDPSession()
+			handle.Release()
+			return nil, errors.New("invalid destination port")
+		}
+		if _, err := s.deps.Dialer.ResolveAndCheckIP(dialCtx, host); err != nil {
+			cancelDial()
+			handle.ReleaseUDPSession()
+			handle.Release()
+			return nil, errors.New("blocked destination")
+		}
+	}
+	cancelDial()
+
+	pc, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		handle.ReleaseUDPSession()
+		handle.Release()
+		return nil, errors.New("connection failed")
+	}
+	if !closer.attach(pc) {
+		_ = pc.Close()
+		handle.ReleaseUDPSession()
+		handle.Release()
+		return nil, errors.New("connection closed")
 	}
 	return &hyOutboundUDPConn{
 		pc:     pc,

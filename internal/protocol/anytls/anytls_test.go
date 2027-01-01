@@ -156,6 +156,15 @@ func TestAnytlsStreamBoundedQueueAndDeadline(t *testing.T) {
 	if _, err := stOver.Read(buf); err == nil || errors.Is(err, io.EOF) {
 		t.Fatalf("overflowed stream MUST return non-EOF abort error (never io.EOF!), got %v", err)
 	}
+
+	// 5. M-2: SetOnAbort triggers callback immediately when Abort fires (unblocks stalled targetConn.Write)!
+	stCb := newAnytlsStream()
+	aborted := false
+	stCb.SetOnAbort(func() { aborted = true })
+	stCb.Abort(errors.New("evicted"))
+	if !aborted {
+		t.Fatalf("M-2: expected SetOnAbort callback to execute immediately on Abort")
+	}
 }
 
 // CR-3: When upstream target sends data and immediately closes TCP (e.g. HTTP/1.0 Connection: close),

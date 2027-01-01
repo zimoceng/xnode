@@ -386,11 +386,15 @@ func (c *Client) sanitizeHTTPError(err error) error {
 		safeURL := ue.URL
 		if u, pErr := url.Parse(ue.URL); pErr == nil {
 			u.RawQuery = ""
+			u.Fragment = ""
 			u.User = nil
 			safeURL = u.String()
-		} else if idx := strings.IndexByte(safeURL, '?'); idx >= 0 {
-			safeURL = safeURL[:idx]
+		} else {
+			if idx := strings.IndexAny(safeURL, "?#"); idx >= 0 {
+				safeURL = safeURL[:idx]
+			}
 		}
+		safeURL = c.redactToken(safeURL)
 		causeStr := "unknown error"
 		if ue.Err != nil {
 			causeStr = c.redactToken(ue.Err.Error())

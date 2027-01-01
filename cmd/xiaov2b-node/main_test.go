@@ -23,6 +23,8 @@ nodes:
     # https://user:COMMENT_URL_PASS@old.panel.example.com
     dns_env:
       cf_dns_api_token: "LOWERCASE_CF_SECRET"
+      CF_Key: "GLOBAL_CF_KEY_SECRET"
+      CF_Email: "owner@secret.example"
     reality:
       private_key: "REALITY_PRIV_SECRET"
 `
@@ -39,6 +41,8 @@ nodes:
 		"COMMENT_FLOW_PASS",
 		"COMMENT_URL_PASS",
 		"LOWERCASE_CF_SECRET",
+		"GLOBAL_CF_KEY_SECRET",
+		"owner@secret.example",
 		"REALITY_PRIV_SECRET",
 	} {
 		if strings.Contains(out, leak) {
@@ -94,5 +98,27 @@ nodes:
 	badRange := validYAML + "    port_range_override: \"30000-20000\"\n"
 	if _, err := config.Parse([]byte(badRange)); err == nil {
 		t.Fatalf("M-14: expected reversed port_range_override to fail validation")
+	}
+
+	// M-9: panel_url containing fragment or query MUST be rejected!
+	badFrag := strings.Replace(validYAML, `"https://panel.example.com"`, `"https://panel.example.com#secret"`, 1)
+	if _, err := config.Parse([]byte(badFrag)); err == nil {
+		t.Fatalf("M-9: expected panel_url with #fragment to be rejected")
+	}
+
+	// M-9: runDeepConfigCheck MUST reject invalid cert_domain token even alongside a valid domain!
+	badDomYAML := strings.Replace(validYAML, "    reality:\n      dest: \"example.com:443\"\n      short_ids: [\"a1b2c3d4\"]\n", "    cert_mode: http\n    cert_domain: \"ok.example.com, ../evil\"\n", 1)
+	cfgBadDom, err := config.Parse([]byte(badDomYAML))
+	if err != nil {
+		t.Fatalf("unexpected parse failure: %v", err)
+	}
+	if err := runDeepConfigCheck(cfgBadDom); err == nil {
+		t.Fatalf("M-9 REGRESSION: runDeepConfigCheck must reject invalid cert_domain token '../evil'")
+	}
+
+	// M-9: wildcard sni under cert_mode=http (with empty cert_domain) MUST be rejected!
+	wildSNI := strings.Replace(validYAML, "    reality:\n      dest: \"example.com:443\"\n      short_ids: [\"a1b2c3d4\"]\n", "    cert_mode: http\n    sni: \"*.edge.example.com\"\n", 1)
+	if _, err := config.Parse([]byte(wildSNI)); err == nil {
+		t.Fatalf("M-9: wildcard sni under cert_mode=http must be rejected")
 	}
 }

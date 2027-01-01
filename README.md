@@ -29,7 +29,7 @@
 **推荐（生产环境 — 锁定不可变 Release Tag 并先校验 `sha256sums.txt`）：**
 
 ```bash
-TAG="v1.1.1"
+TAG="v1.1.2"
 curl -fsSLO "https://github.com/zimoceng/xnode/releases/download/${TAG}/install.sh"
 curl -fsSLO "https://github.com/zimoceng/xnode/releases/download/${TAG}/sha256sums.txt"
 grep ' install\.sh$' sha256sums.txt | sha256sum -c -

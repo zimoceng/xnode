@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.1"
+	version   = "1.1.2"
 	buildTime = "dev"
 )
 
@@ -307,7 +307,8 @@ func main() {
 }
 
 func runDeepConfigCheck(cfg *config.Config) error {
-	logger := initLogger(cfg.Log)
+	// Direct check-time logs to stderr so stdout contains ONLY the machine-parseable "config OK ..." line (M-9).
+	logger := initLoggerWithWriter(cfg.Log, os.Stderr)
 	if _, err := dns.NewRouter(cfg.DNS, logger); err != nil {
 		return fmt.Errorf("dns config: %w", err)
 	}
@@ -338,8 +339,16 @@ func runDeepConfigCheck(cfg *config.Config) error {
 				return fmt.Errorf("nodes[%d] (%s): invalid cert_file/key_file: %w", i, n.Name, err)
 			}
 		}
-		if n.CertDomain != "" {
-			for _, dom := range tlsutil.ParseDomains(n.CertDomain) {
+		if rawDom := strings.TrimSpace(n.CertDomain); rawDom != "" {
+			// Split raw cert_domain directly so invalid tokens are NEVER silently dropped by ParseDomains (M-9)!
+			tokens := strings.FieldsFunc(rawDom, func(r rune) bool {
+				return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+			})
+			if len(tokens) == 0 {
+				return fmt.Errorf("nodes[%d] (%s): empty cert_domain", i, n.Name)
+			}
+			for _, dom := range tokens {
+				dom = strings.ToLower(strings.TrimSpace(dom))
 				if !tlsutil.IsValidACMEDomain(dom) {
 					return fmt.Errorf("nodes[%d] (%s): invalid cert_domain %q", i, n.Name, dom)
 				}
@@ -433,6 +442,11 @@ func maskYAMLNode(n *yaml.Node) {
 			k.HeadComment = maskCommentSecrets(k.HeadComment)
 			k.LineComment = maskCommentSecrets(k.LineComment)
 			k.FootComment = maskCommentSecrets(k.FootComment)
+			if k.Kind == yaml.ScalarNode && strings.EqualFold(strings.TrimSpace(k.Value), "dns_env") && v.Kind == yaml.MappingNode {
+				// Redact EVERY value under dns_env (e.g. CF_Key, CF_Email, CF_DNS_API_TOKEN) unconditionally (M-9)!
+				maskAllMappingScalars(v)
+				continue
+			}
 			if k.Kind == yaml.ScalarNode && v.Kind == yaml.ScalarNode && strings.TrimSpace(v.Value) != "" {
 				if isSensitiveYAMLKey(k.Value) {
 					v.Value = "***REDACTED***"
@@ -452,6 +466,33 @@ func maskYAMLNode(n *yaml.Node) {
 	}
 	for _, child := range n.Content {
 		maskYAMLNode(child)
+	}
+}
+
+func maskAllMappingScalars(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	n.HeadComment = maskCommentSecrets(n.HeadComment)
+	n.LineComment = maskCommentSecrets(n.LineComment)
+	n.FootComment = maskCommentSecrets(n.FootComment)
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k := n.Content[i]
+			v := n.Content[i+1]
+			k.HeadComment = maskCommentSecrets(k.HeadComment)
+			k.LineComment = maskCommentSecrets(k.LineComment)
+			k.FootComment = maskCommentSecrets(k.FootComment)
+			if v.Kind == yaml.ScalarNode && strings.TrimSpace(v.Value) != "" {
+				v.Value = "***REDACTED***"
+				v.Tag = "!!str"
+			} else {
+				maskAllMappingScalars(v)
+			}
+			v.HeadComment = maskCommentSecrets(v.HeadComment)
+			v.LineComment = maskCommentSecrets(v.LineComment)
+			v.FootComment = maskCommentSecrets(v.FootComment)
+		}
 	}
 }
 
@@ -480,6 +521,10 @@ func (h *rateLimitedHandler) WithGroup(name string) slog.Handler {
 }
 
 func initLogger(lc config.LogConfig) *slog.Logger {
+	return initLoggerWithWriter(lc, os.Stdout)
+}
+
+func initLoggerWithWriter(lc config.LogConfig, w *os.File) *slog.Logger {
 	var lvl slog.Level
 	switch lc.Level {
 	case "debug":
@@ -494,9 +539,9 @@ func initLogger(lc config.LogConfig) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: lvl}
 	var h slog.Handler
 	if strings.EqualFold(lc.Format, "json") {
-		h = slog.NewJSONHandler(os.Stdout, opts)
+		h = slog.NewJSONHandler(w, opts)
 	} else {
-		h = slog.NewTextHandler(os.Stdout, opts)
+		h = slog.NewTextHandler(w, opts)
 	}
 	if lc.RateLimitPerSec > 0 {
 		burst := lc.RateLimitPerSec * 2

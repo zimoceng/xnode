@@ -276,3 +276,64 @@ func TestH2_DirectStreamHalfZeroIdleTimeoutClearsDeadlines(t *testing.T) {
 		t.Fatalf("directStreamHalf returned unexpected error: %v", rErr)
 	}
 }
+
+// H-2 & M-5: visionStreamConn handles <21B unpadded first packets immediately, poisons cleanly
+// on mid-block read timeout so XUDP cannot desync framing, and vlessStdConn.CloseWrite flushes [0x00,0x00]!
+func TestH2AndM5_VisionStreamConnUnpaddedShortAndMidBlockTimeout(t *testing.T) {
+	id16, _ := ParseUUID16("77777777-1111-2222-3333-444444444444")
+
+	// 1. M-5: <21B unpadded first packet MUST return immediately without deadlocking for 21 bytes!
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	vs1 := newVisionStreamConn(context.Background(), s1, s1, id16, nil)
+	go func() {
+		_, _ = c1.Write([]byte("short"))
+	}()
+	_ = s1.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 16)
+	n, err := vs1.Read(buf)
+	if err != nil || string(buf[:n]) != "short" {
+		t.Fatalf("M-5 REGRESSION: <21B unpadded packet failed: n=%d got=%q err=%v", n, string(buf[:n]), err)
+	}
+
+	// 2. H-2: Timeout mid-Vision-block MUST set IsCleanBlockBoundary()=false and prevent corrupted continuation!
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	vs2 := newVisionStreamConn(context.Background(), s2, s2, id16, nil)
+	go func() {
+		// Send UUID + Vision header declaring contentLen=100, then ONLY 5 bytes -> forces mid-block timeout!
+		var partial bytes.Buffer
+		partial.Write(id16[:])
+		partial.WriteByte(visionCmdContinue)
+		partial.Write([]byte{0x00, 0x64}) // contentLen = 100
+		partial.Write([]byte{0x00, 0x00}) // padLen = 0
+		partial.Write([]byte("12345"))
+		_, _ = c2.Write(partial.Bytes())
+	}()
+	_ = s2.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, err := vs2.Read(buf); err == nil {
+		t.Fatalf("expected timeout error on incomplete Vision block")
+	}
+	if vs2.IsCleanBlockBoundary() {
+		t.Fatalf("H-2 REGRESSION: mid-block timeout MUST mark visionStreamConn boundary dirty!")
+	}
+	_ = s2.SetReadDeadline(time.Time{})
+	if _, err := vs2.Read(buf); err != io.ErrUnexpectedEOF {
+		t.Fatalf("H-2 REGRESSION: subsequent Read on poisoned visionStreamConn must return io.ErrUnexpectedEOF, got %v", err)
+	}
+
+	// 3. M-5: vlessStdConn.CloseWrite() MUST flush [0x00, 0x00] when no payload was written yet!
+	c3, s3 := net.Pipe()
+	defer c3.Close()
+	vc := &vlessStdConn{Conn: s3}
+	go func() {
+		_ = vc.CloseWrite()
+		_ = s3.Close()
+	}()
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(c3, hdr); err != nil || hdr[0] != 0 || hdr[1] != 0 {
+		t.Fatalf("M-5 REGRESSION: vlessStdConn.CloseWrite did not flush [0x00,0x00]: hdr=%x err=%v", hdr, err)
+	}
+}

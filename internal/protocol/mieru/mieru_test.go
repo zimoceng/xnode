@@ -1,11 +1,16 @@
 package mieru
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"xiaov2b-node/internal/config"
+	"xiaov2b-node/internal/limiter"
 	"xiaov2b-node/internal/panel"
 	"xiaov2b-node/internal/protocol"
 )
@@ -88,6 +93,70 @@ func TestH4_UpdateConfigAfterCloseIsNoOp(t *testing.T) {
 	}
 	if srv.ListenSummary() != "" {
 		t.Fatalf("expected empty ListenSummary after Close, got %q", srv.ListenSummary())
+	}
+}
+
+// H-3: After UpdateConfig fails to start newMux (leaving s.mux==nil), a subsequent valid UpdateConfig
+// MUST cleanly recover the node instead of permanently bricking it!
+func TestH3_UpdateConfigRecoversAfterFailedRestart(t *testing.T) {
+	pickFreePort := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		return p
+	}
+	p1 := pickFreePort()
+	// Hold a busy TCP port to force UpdateConfig's newMux.Start() to fail with EADDRINUSE!
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close()
+	busyPort := busyLn.Addr().(*net.TCPAddr).Port
+	p2 := pickFreePort()
+
+	lim := limiter.NewManager(limiter.Options{MaxConns: 16, MaxConnsPerUser: 8})
+	srv := New(protocol.Deps{
+		NodeConfig: config.NodeConfig{
+			Name:              "mieru-h3-test",
+			ListenIP:          "127.0.0.1",
+			TransportOverride: "TCP",
+			MTU:               1400,
+		},
+		PanelConfig: &panel.NodeConfigResp{
+			ServerPort: panel.FlexInt(p1),
+			Transport:  "TCP",
+		},
+		Limiter:        lim,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		TCPIdleTimeout: 10 * time.Second,
+		UDPIdleTimeout: 10 * time.Second,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx, []panel.User{{ID: 1, UUID: "11111111-2222-3333-4444-555555555555"}}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. Force UpdateConfig to fail on busyPort (leaves s.mux == nil & listenSummary == "")
+	if err := srv.UpdateConfig(&panel.NodeConfigResp{ServerPort: panel.FlexInt(busyPort), Transport: "TCP"}); err == nil {
+		t.Fatalf("expected UpdateConfig to busy TCP port %d to fail", busyPort)
+	}
+	if srv.ListenSummary() != "" {
+		t.Fatalf("expected empty ListenSummary after failed restart, got %q", srv.ListenSummary())
+	}
+
+	// 2. Subsequent valid UpdateConfig to free port p2 MUST recover and restore listener (H-3)!
+	if err := srv.UpdateConfig(&panel.NodeConfigResp{ServerPort: panel.FlexInt(p2), Transport: "TCP"}); err != nil {
+		t.Fatalf("H-3 REGRESSION: UpdateConfig failed to recover after prior error: %v", err)
+	}
+	if srv.ListenSummary() == "" {
+		t.Fatalf("H-3 REGRESSION: expected recovered ListenSummary after valid UpdateConfig")
 	}
 }
 

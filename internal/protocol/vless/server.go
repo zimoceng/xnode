@@ -589,7 +589,8 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 			break
 		}
 		if rerr != nil {
-			if total > 0 && s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
+			// NEVER forward a truncated VLESS v0 header (initBuf[0]==0x00 carrying UUID bytes) to FallbackAddr (M-6)!
+			if total > 0 && initBuf[0] != 0x00 && s.mode == "tls" && s.deps.NodeConfig.FallbackAddr != "" {
 				s.serveTLSFallback(ctx, conn, initBuf[:total])
 			}
 			return
@@ -704,6 +705,7 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 
 func (s *Server) serveTLSFallback(ctx context.Context, clientConn net.Conn, initialBytes []byte) {
 	protocol.ServeFallback(ctx, s.deps.NodeConfig.FallbackAddr, clientConn, initialBytes)
+	_ = clientConn.Close()
 }
 
 func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string, dstPort int, handle *limiter.UserHandle) {
@@ -725,8 +727,12 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 		idle = 2 * time.Minute
 	}
 
-	var writeMu sync.Mutex
-	var wg sync.WaitGroup
+	var (
+		writeMu    sync.Mutex
+		wg         sync.WaitGroup
+		lastActive atomic.Int64
+	)
+	lastActive.Store(time.Now().UnixNano())
 	wg.Add(2)
 
 	// Client -> Target UDP (length-prefixed uint16 packets)
@@ -741,9 +747,22 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 		var lenBuf [2]byte
 		for {
 			_ = stream.SetReadDeadline(time.Now().Add(idle))
-			if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+			nLen, err := io.ReadFull(stream, lenBuf[:])
+			if err != nil {
+				if nLen == 0 {
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						clean := true
+						if vs, ok := stream.(*visionStreamConn); ok && !vs.IsCleanBlockBoundary() {
+							clean = false
+						}
+						if clean && time.Since(time.Unix(0, lastActive.Load())) < idle {
+							continue
+						}
+					}
+				}
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 			pLen := int(binary.BigEndian.Uint16(lenBuf[:]))
 			if pLen == 0 {
 				continue
@@ -752,11 +771,12 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 			if _, err := io.ReadFull(stream, payload); err != nil {
 				return
 			}
-			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
-				continue
-			}
+			// Account upload BEFORE BT drop so spam traffic hits speed limits & billing (M-4).
 			if err := handle.RecordUpload(ctx, pLen); err != nil {
 				return
+			}
+			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
+				continue
 			}
 			_ = udpConn.SetWriteDeadline(time.Now().Add(idle))
 			_, _ = udpConn.Write(payload)
@@ -776,8 +796,12 @@ func (s *Server) handleUDP(ctx context.Context, stream net.Conn, dstHost string,
 			_ = udpConn.SetReadDeadline(time.Now().Add(idle))
 			n, err := udpConn.Read(buf)
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idle {
+					continue
+				}
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 			if n > 65535 {
 				continue
 			}
@@ -873,6 +897,14 @@ func (c *vlessStdConn) Read(p []byte) (int, error) {
 }
 
 func (c *vlessStdConn) CloseWrite() error {
+	// Flush mandatory 2-byte VLESS response header [0x00, 0x00] before half-closing an empty response stream (M-5)!
+	c.respMu.Lock()
+	needHdr := !c.respSent
+	c.respSent = true
+	c.respMu.Unlock()
+	if needHdr {
+		_, _ = c.Conn.Write([]byte{0x00, 0x00})
+	}
 	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}

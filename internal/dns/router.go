@@ -370,6 +370,74 @@ func (r *Router) ResolveAll(ctx context.Context, host string) ([]net.IP, error) 
 	}
 }
 
+// ResolveAllDualStack resolves BOTH IPv4 (A) and IPv6 (AAAA) records without early-returning
+// on prefer_ipv4/prefer_ipv6, used by Fail-Closed SOCKS5 chain SSRF pre-checks (M-8).
+func (r *Router) ResolveAllDualStack(ctx context.Context, host string) ([]net.IP, error) {
+	host = strings.TrimSpace(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, nil
+	}
+	dom := strings.ToLower(strings.TrimSuffix(host, "."))
+	if dom == "" {
+		return nil, errors.New("empty hostname")
+	}
+
+	_, unlockServer, gid := r.MatchUnlock(dom)
+	cacheKey := fmt.Sprintf("dual|%d|%s", gid, dom)
+	now := time.Now()
+	if entry, ok := r.getCache(cacheKey, now); ok {
+		if entry.negative || len(entry.ips) == 0 {
+			return nil, fmt.Errorf("dns negative cache hit for %s", dom)
+		}
+		return cloneIPs(entry.ips), nil
+	}
+
+	strategy := r.strategy
+	var upstreams []string
+	if gid > 0 {
+		g := r.groups[gid-1]
+		strategy = g.strategy
+		upstreams = []string{unlockServer}
+	} else {
+		upstreams = r.servers
+	}
+
+	var (
+		ips           []net.IP
+		ttl           time.Duration
+		authoritative bool
+		err           error
+	)
+	if strategy != "system" && len(upstreams) > 0 {
+		ips, ttl, authoritative, err = r.queryUpstreams(ctx, dom, upstreams, "dual_all")
+	} else {
+		qCtx, cancel := context.WithTimeout(ctx, r.timeout)
+		ips, err = r.querySystem(qCtx, dom, "dual_all")
+		cancel()
+		ttl = r.minTTL
+		if err != nil {
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+				authoritative = true
+			}
+		} else if len(ips) == 0 {
+			authoritative = true
+		}
+	}
+	if err != nil || len(ips) == 0 {
+		if authoritative {
+			r.storeCache(cacheKey, cacheEntry{expiresAt: now.Add(r.negTTL), negative: true})
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("no IP records for %s", dom)
+	}
+	ttl = r.clampTTL(ttl)
+	r.storeCache(cacheKey, cacheEntry{ips: ips, expiresAt: now.Add(ttl)})
+	return cloneIPs(ips), nil
+}
+
 func (r *Router) resolveUncached(ctx context.Context, dom string, gid int, unlockServer, cacheKey string) ([]net.IP, error) {
 	strategy := r.strategy
 	var upstreams []string
@@ -388,7 +456,8 @@ func (r *Router) resolveUncached(ctx context.Context, dom string, gid int, unloc
 		authoritative bool
 		err           error
 	)
-	if len(upstreams) > 0 {
+	// Honor strategy == "system" explicitly even when dns.servers is populated (M-8).
+	if strategy != "system" && len(upstreams) > 0 {
 		ips, ttl, authoritative, err = r.queryUpstreams(ctx, dom, upstreams, strategy)
 	} else {
 		qCtx, cancel := context.WithTimeout(ctx, r.timeout)

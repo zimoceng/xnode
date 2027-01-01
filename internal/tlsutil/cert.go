@@ -200,7 +200,7 @@ func BuildServerTLSConfig(ctx context.Context, opts ServerTLSOptions) (*tls.Conf
 		err = mgr.EnsureCert(issueCtx)
 		cancel()
 		if err != nil {
-			evictSharedACMEManagerIfUncached(mgr)
+			releaseSharedACMEManager(mgr)
 			return nil, fmt.Errorf("ACME (%s) ensure cert failed: %w", mode, err)
 		}
 		mgr.EnsureRenewLoopStarted(ctx)

@@ -78,10 +78,12 @@ type ACMEManager struct {
 	activeCert   atomic.Pointer[tls.Certificate]
 	renewMu      sync.Mutex
 	renewStarted atomic.Bool
+	refCount     int                // guarded by sharedACMEMu (M-7)
+	renewCancel  context.CancelFunc // guarded by sharedACMEMu (M-7)
 }
 
 // Process-wide shared manager registry keyed by normalized disk storage key (certDir + primaryDomain)
-// so multi-node configs sharing a certificate path never race on disk writes or Let's Encrypt rate limits (H-1).
+// so multi-node configs sharing a certificate path never race on disk writes or Let's Encrypt rate limits (H-1, M-7).
 var (
 	sharedACMEMu   sync.Mutex
 	sharedACMEMgrs = make(map[string]*ACMEManager)
@@ -116,26 +118,41 @@ func getOrCreateSharedACMEManager(opts ACMEOptions) (*ACMEManager, error) {
 			return nil, fmt.Errorf("conflicting ACME settings for certificate path %q (existing mode=%s key=%s domains=%v vs new mode=%s key=%s domains=%v)",
 				key, existing.opts.Mode, existing.opts.KeyLength, exSorted, wantMode, wantKL, wantSorted)
 		}
+		existing.refCount++
 		return existing, nil
 	}
 	mgr, err := NewACMEManager(opts)
 	if err != nil {
 		return nil, err
 	}
+	mgr.refCount = 1
 	sharedACMEMgrs[key] = mgr
 	return mgr, nil
 }
 
-func evictSharedACMEManagerIfUncached(mgr *ACMEManager) {
-	if mgr == nil || mgr.activeCert.Load() != nil {
+// releaseSharedACMEManager decrements the shared reference count, canceling the renewal loop and
+// evicting uncached/unused entries cleanly when the LAST referencing node shuts down or fails init (M-7).
+func releaseSharedACMEManager(mgr *ACMEManager) {
+	if mgr == nil {
 		return
 	}
 	key := filepath.Clean(mgr.certPath)
 	sharedACMEMu.Lock()
-	if cur, ok := sharedACMEMgrs[key]; ok && cur == mgr && cur.activeCert.Load() == nil {
-		delete(sharedACMEMgrs, key)
+	if mgr.refCount > 0 {
+		mgr.refCount--
+	}
+	var cancelFn context.CancelFunc
+	if mgr.refCount == 0 {
+		cancelFn = mgr.renewCancel
+		mgr.renewCancel = nil
+		if cur, ok := sharedACMEMgrs[key]; ok && cur == mgr {
+			delete(sharedACMEMgrs, key)
+		}
 	}
 	sharedACMEMu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
 }
 
 // NormalizeKeyLength validates and canonicalizes soga-style cert_key_length values.
@@ -375,14 +392,24 @@ func (m *ACMEManager) EnsureCert(ctx context.Context) error {
 	return nil
 }
 
-// EnsureRenewLoopStarted starts at most one process-scoped background renewal loop per shared
-// ACMEManager (H-1: bound to context.Background() rather than a single node's ctx so stopping one
-// node in a multi-node deployment NEVER terminates renewal for sibling nodes!).
-func (m *ACMEManager) EnsureRenewLoopStarted(_ context.Context) {
-	if !m.renewStarted.CompareAndSwap(false, true) {
-		return
+// EnsureRenewLoopStarted attaches nodeCtx to the shared ACMEManager's ref-counted lifecycle:
+// the background renewal loop stays alive as long as AT LEAST ONE referencing node is running
+// (H-1) and cleanly cancels when the last referencing node shuts down (M-7).
+func (m *ACMEManager) EnsureRenewLoopStarted(nodeCtx context.Context) {
+	sharedACMEMu.Lock()
+	if m.renewCancel == nil && m.renewStarted.CompareAndSwap(false, true) {
+		rCtx, rCancel := context.WithCancel(context.Background())
+		m.renewCancel = rCancel
+		sharedACMEMu.Unlock()
+		m.StartRenewLoop(rCtx)
+	} else {
+		sharedACMEMu.Unlock()
 	}
-	m.StartRenewLoop(context.Background())
+	if nodeCtx != nil {
+		context.AfterFunc(nodeCtx, func() {
+			releaseSharedACMEManager(m)
+		})
+	}
 }
 
 // StartRenewLoop checks certificate validity every 12h and hot-renews seamlessly 30 days before expiry.
@@ -520,11 +547,9 @@ func (m *ACMEManager) obtainAndSave(ctx context.Context) (*tls.Certificate, *x50
 	}
 	tlsCert.Leaf = leaf
 
-	if err := atomicWriteFile(m.keyPath, keyPEM, 0o600); err != nil {
-		return nil, nil, fmt.Errorf("write privkey: %w", err)
-	}
-	if err := atomicWriteFile(m.certPath, certPEM.Bytes(), 0o644); err != nil {
-		return nil, nil, fmt.Errorf("write fullchain: %w", err)
+	// Stage and fsync BOTH temp files before renaming either so disk-full failures never leave a mismatched pair (M-7).
+	if err := atomicWritePair(m.keyPath, keyPEM, 0o600, m.certPath, certPEM.Bytes(), 0o644); err != nil {
+		return nil, nil, fmt.Errorf("persist issued keypair: %w", err)
 	}
 	return &tlsCert, leaf, nil
 }
@@ -676,39 +701,77 @@ func generateCertKey(keyLength string) (crypto.Signer, []byte, error) {
 	}
 }
 
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+func stageTempFile(path string, data []byte, perm os.FileMode) (string, error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-cert-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpName := tmp.Name()
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return err
+		return "", err
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return err
+		return "", err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
+		return "", err
+	}
+	return tmpName, nil
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmpName, err := stageTempFile(path, data, perm)
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+func atomicWritePair(path1 string, data1 []byte, perm1 os.FileMode, path2 string, data2 []byte, perm2 os.FileMode) error {
+	tmp1, err := stageTempFile(path1, data1, perm1)
+	if err != nil {
+		return err
+	}
+	tmp2, err := stageTempFile(path2, data2, perm2)
+	if err != nil {
+		_ = os.Remove(tmp1)
+		return err
+	}
+	if err := os.Rename(tmp1, path1); err != nil {
+		_ = os.Remove(tmp1)
+		_ = os.Remove(tmp2)
+		return err
+	}
+	if err := os.Rename(tmp2, path2); err != nil {
+		_ = os.Remove(tmp2)
+		return err
+	}
+	syncDir(filepath.Dir(path1))
+	if d2 := filepath.Dir(path2); d2 != filepath.Dir(path1) {
+		syncDir(d2)
 	}
 	return nil
 }
@@ -772,6 +835,8 @@ func acquireHTTP01Route(listenAddr, path, body string) (func(), error) {
 			slot.refs--
 			var srvToClose *http.Server
 			if slot.refs <= 0 {
+				// Close listener BEFORE deleting map entry so immediate concurrent re-acquire never hits EADDRINUSE (M-7)!
+				_ = slot.ln.Close()
 				delete(http01Slots, listenAddr)
 				srvToClose = slot.srv
 			}

@@ -50,15 +50,17 @@ var udpBufPool = sync.Pool{
 type Server struct {
 	deps protocol.Deps
 
-	opMu          sync.Mutex // serializes Start / UpdateConfig / Close lifecycle transitions (H-4)
-	mu            sync.Mutex
-	closed        bool
-	parentCtx     context.Context
-	mux           *mproto.Mux
-	lastUsers     []panel.User
-	listenSummary string
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	opMu               sync.Mutex // serializes Start / UpdateConfig / Close lifecycle transitions (H-4)
+	mu                 sync.Mutex
+	started            bool // tracks successful Start() so failed UpdateConfig can recover cleanly (H-3)
+	closed             bool
+	parentCtx          context.Context
+	mux                *mproto.Mux
+	lastUsers          []panel.User
+	listenSummary      string
+	lastTrafficPattern string
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
 }
 
 func New(deps protocol.Deps) *Server {
@@ -90,7 +92,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 		cancel()
 		return err
 	}
-	tpCfg, err := s.buildTrafficPattern(s.deps.PanelConfig)
+	tpCfg, tpKey, err := s.buildTrafficPattern(s.deps.PanelConfig)
 	if err != nil {
 		cancel()
 		return err
@@ -115,11 +117,13 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	}
 
 	s.mu.Lock()
+	s.started = true
 	s.parentCtx = parentCtx
 	s.cancel = cancel
 	s.mux = mux
 	s.lastUsers = append([]panel.User(nil), users...)
 	s.listenSummary = formatBindings(listenIP, bindings)
+	s.lastTrafficPattern = tpKey
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -150,12 +154,13 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	defer s.opMu.Unlock()
 
 	s.mu.Lock()
-	if s.closed || s.mux == nil {
+	if s.closed || !s.started {
 		s.mu.Unlock()
 		return nil
 	}
 	oldMux := s.mux
 	oldSummary := s.listenSummary
+	oldPattern := s.lastTrafficPattern
 	oldCancel := s.cancel
 	parentCtx := s.parentCtx
 	usersCopy := append([]panel.User(nil), s.lastUsers...)
@@ -173,27 +178,30 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 		return err
 	}
 	newSummary := formatBindings(listenIP, bindings)
-	if newSummary == oldSummary {
+	tpCfg, newPattern, err := s.buildTrafficPattern(nodeCfg)
+	if err != nil {
+		return err
+	}
+	if oldMux != nil && newSummary == oldSummary && newPattern == oldPattern {
 		return nil
 	}
 	endpoints, err := appctlcommon.AddrPortToUnderlayProperties(listenIP, bindings, s.deps.NodeConfig.MTU)
 	if err != nil {
 		return err
 	}
-	tpCfg, err := s.buildTrafficPattern(nodeCfg)
-	if err != nil {
-		return err
-	}
 
-	// Close old Mux & clear listenSummary so a failed restart can cleanly recover on next UpdateConfig (H-4)!
+	// Close old Mux & clear listenSummary so a failed restart can cleanly recover on next UpdateConfig (H-3/H-4)!
 	if oldCancel != nil {
 		oldCancel()
 	}
-	_ = oldMux.Close()
+	if oldMux != nil {
+		_ = oldMux.Close()
+	}
 	s.mu.Lock()
 	s.mux = nil
 	s.cancel = nil
 	s.listenSummary = ""
+	s.lastTrafficPattern = ""
 	s.mu.Unlock()
 
 	if parentCtx == nil {
@@ -222,6 +230,7 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	s.mux = newMux
 	s.cancel = cancel
 	s.listenSummary = newSummary
+	s.lastTrafficPattern = newPattern
 	latestUsers := append([]panel.User(nil), s.lastUsers...)
 	s.mu.Unlock()
 	latestMieru := convertMieruUsers(latestUsers)
@@ -326,6 +335,15 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 	proxyConn := apicommon.WrapHierarchyConn(rawConn)
 	defer proxyConn.Close()
 
+	// Fast eviction check when upstream underlay already populated UserName BEFORE PreAuthSem / SOCKS5 read (M-10).
+	userCtx, ok := proxyConn.(apicommon.UserContext)
+	if !ok {
+		return
+	}
+	if preUUID := userCtx.UserName(); preUUID != "" && !s.deps.Limiter.IsActive(preUUID) {
+		return
+	}
+
 	releasePreAuth, ok := protocol.AcquirePreAuth(ctx, s.deps.PreAuthSem)
 	if !ok {
 		return
@@ -353,11 +371,10 @@ func (s *Server) handleConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 
-	userCtx, ok := proxyConn.(apicommon.UserContext)
-	if !ok {
+	userUUID := userCtx.UserName()
+	if userUUID == "" || !s.deps.Limiter.IsActive(userUUID) {
 		return
 	}
-	userUUID := userCtx.UserName()
 	if userUUID == "" {
 		return
 	}
@@ -483,8 +500,9 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 		return
 	}
 
-	tracked := limiter.NewTrackedConn(ctx, proxyConn, handle)
-	tunnel := apicommon.NewPacketOverStreamTunnel(tracked)
+	// Account actual UDP payload bytes explicitly instead of wrapping tunnel with TrackedConn,
+	// avoiding billing SOCKS5 framing headers while still rate-limiting payload floods before drops (M-10).
+	tunnel := apicommon.NewPacketOverStreamTunnel(proxyConn)
 	idleTimeout := s.deps.UDPIdleTimeout
 	if idleTimeout <= 0 {
 		idleTimeout = 2 * time.Minute
@@ -514,6 +532,11 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 			}
 			if addr.Port <= 0 || addr.Port > 65535 {
 				continue
+			}
+			if len(payload) > 0 {
+				if err := handle.RecordUpload(ctx, len(payload)); err != nil {
+					return
+				}
 			}
 			if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
 				continue
@@ -554,6 +577,11 @@ func (s *Server) handleUDPAssociate(ctx context.Context, proxyConn net.Conn, han
 			// Drop oversized datagrams (>65535 with header) instead of crashing the whole UDP associate session (M-13).
 			if len(header)+nr > 65535 {
 				continue
+			}
+			if nr > 0 {
+				if err := handle.RecordDownload(ctx, nr); err != nil {
+					return
+				}
 			}
 			start := constant.Socks5MaxUDPHeaderLen - len(header)
 			copy(buf[start:constant.Socks5MaxUDPHeaderLen], header)
@@ -617,7 +645,7 @@ func (s *Server) buildPortBindings(nodeCfg *panel.NodeConfigResp) ([]*appctlpb.P
 	return bindings, nil
 }
 
-func (s *Server) buildTrafficPattern(nodeCfg *panel.NodeConfigResp) (*trafficpattern.Config, error) {
+func (s *Server) buildTrafficPattern(nodeCfg *panel.NodeConfigResp) (*trafficpattern.Config, string, error) {
 	rawStr := strings.TrimSpace(s.deps.NodeConfig.TrafficPattern)
 	if rawStr == "" && len(nodeCfg.TrafficPattern) > 0 {
 		trimmed := strings.TrimSpace(string(nodeCfg.TrafficPattern))
@@ -631,20 +659,23 @@ func (s *Server) buildTrafficPattern(nodeCfg *panel.NodeConfigResp) (*trafficpat
 		}
 	}
 	if rawStr == "" {
-		return trafficpattern.NewConfig(nil)
+		cfg, err := trafficpattern.NewConfig(nil)
+		return cfg, "", err
 	}
 	var pbTP appctlpb.TrafficPattern
 	if strings.HasPrefix(rawStr, "{") {
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(rawStr), &pbTP); err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		return trafficpattern.NewConfig(&pbTP)
+		cfg, err := trafficpattern.NewConfig(&pbTP)
+		return cfg, rawStr, err
 	}
 	decoded, err := trafficpattern.Decode(rawStr)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return trafficpattern.NewConfig(decoded)
+	cfg, err := trafficpattern.NewConfig(decoded)
+	return cfg, rawStr, err
 }
 
 func convertMieruUsers(users []panel.User) map[string]*appctlpb.User {

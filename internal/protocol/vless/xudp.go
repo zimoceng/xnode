@@ -184,10 +184,19 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 	var lenBuf [2]byte
 	for {
 		_ = stream.SetReadDeadline(time.Now().Add(idle))
-		if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				if time.Since(time.Unix(0, streamLastTouch.Load())) < idle {
-					continue
+		nLen, err := io.ReadFull(stream, lenBuf[:])
+		if err != nil {
+			// ONLY continue across idle read timeouts when ZERO bytes of lenBuf were consumed AND
+			// the underlying visionStreamConn did not suffer a mid-block timeout (H-2)!
+			if nLen == 0 {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					cleanBoundary := true
+					if vs, ok := stream.(*visionStreamConn); ok && !vs.IsCleanBlockBoundary() {
+						cleanBoundary = false
+					}
+					if cleanBoundary && time.Since(time.Unix(0, streamLastTouch.Load())) < idle {
+						continue
+					}
 				}
 			}
 			return
@@ -215,6 +224,10 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 			if pLen > 0 {
 				payload = make([]byte, pLen)
 				if _, err := io.ReadFull(stream, payload); err != nil {
+					return
+				}
+				// Bill and rate-limit ALL received XUDP payloads immediately before status/policy drops (M-4).
+				if err := handle.RecordUpload(ctx, pLen); err != nil {
 					return
 				}
 			}
@@ -294,12 +307,8 @@ func (s *Server) handleXUDP(ctx context.Context, stream net.Conn, handle *limite
 	}
 }
 
-func (s *Server) sendXUDPPacket(ctx context.Context, xs *xudpSession, host string, port int, payload []byte, handle *limiter.UserHandle) error {
+func (s *Server) sendXUDPPacket(ctx context.Context, xs *xudpSession, host string, port int, payload []byte, _ *limiter.UserHandle) error {
 	xs.lastActive.Store(time.Now().UnixNano())
-	// Account upload BEFORE audit/DNS drops so blocked/invalid flood packets still hit speed limits (M-10).
-	if err := handle.RecordUpload(ctx, len(payload)); err != nil {
-		return err
-	}
 	if s.deps.Dialer.BlockBT && audit.IsPlaintextBT(payload) {
 		return nil
 	}

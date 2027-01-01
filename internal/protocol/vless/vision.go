@@ -685,6 +685,10 @@ func visionRelay(
 						framed := encodeVisionPacket(piece, userUUID, !respHeaderSent, !uuidPrefixSent, cmd, longPad)
 						respHeaderSent = true
 						uuidPrefixSent = true
+						// Publish s2cDirect BEFORE emitting visionCmdDirect so peer responses never race (M-5).
+						if switchDirectNow {
+							s2cDirect.Store(true)
+						}
 						_ = clientTLS.SetWriteDeadline(time.Now().Add(writeTimeout))
 						if _, wErr := clientTLS.Write(framed); wErr != nil {
 							abortBoth()
@@ -693,7 +697,6 @@ func visionRelay(
 					}
 
 					if switchDirectNow {
-						s2cDirect.Store(true)
 						if len(rest) > 0 {
 							_ = rawClient.SetWriteDeadline(time.Now().Add(writeTimeout))
 							if _, wErr := rawClient.Write(rest); wErr != nil {
@@ -872,6 +875,7 @@ type visionStreamConn struct {
 	readMu         sync.Mutex
 	readFirst      bool
 	unpadding      bool
+	corrupted      atomic.Bool // set if a partial Vision block read failed/timed out mid-frame (H-2)
 	zeroContentRun int
 	paddedBlocks   int
 	readBuf        bytes.Buffer
@@ -896,9 +900,18 @@ func newVisionStreamConn(ctx context.Context, conn net.Conn, r io.Reader, uuid [
 	}
 }
 
+// IsCleanBlockBoundary reports whether no partial Vision padding frame was discarded by an earlier read error (H-2).
+func (v *visionStreamConn) IsCleanBlockBoundary() bool {
+	return !v.corrupted.Load()
+}
+
 func (v *visionStreamConn) Read(p []byte) (int, error) {
 	v.readMu.Lock()
 	defer v.readMu.Unlock()
+
+	if v.corrupted.Load() {
+		return 0, io.ErrUnexpectedEOF
+	}
 
 	for {
 		if v.readBuf.Len() > 0 {
@@ -910,55 +923,83 @@ func (v *visionStreamConn) Read(p []byte) (int, error) {
 
 		var hdr [5]byte
 		if v.readFirst {
+			// Incremental first-block read: if client sends an unpadded packet <21B that does not start
+			// with uuid, fall back immediately instead of deadlocking waiting for 21 bytes (M-5)!
 			var peek [21]byte
-			if _, err := io.ReadFull(v.r, peek[:]); err != nil {
-				return 0, err
+			got := 0
+			for got < 21 {
+				n, err := v.r.Read(peek[got:])
+				if n > 0 {
+					got += n
+					cmpLen := got
+					if cmpLen > 16 {
+						cmpLen = 16
+					}
+					if !bytes.Equal(peek[:cmpLen], v.uuid[:cmpLen]) {
+						v.readFirst = false
+						v.unpadding = false
+						v.readBuf.Write(peek[:got])
+						return v.readBuf.Read(p)
+					}
+				}
+				if got >= 21 {
+					break
+				}
+				if err != nil {
+					if got > 0 {
+						v.corrupted.Store(true)
+					}
+					return 0, err
+				}
 			}
 			v.readFirst = false
-			if bytes.Equal(peek[:16], v.uuid[:]) {
-				copy(hdr[:], peek[16:21])
-			} else {
-				// Fallback gracefully if client sent unpadded bytes.
-				v.unpadding = false
-				v.readBuf.Write(peek[:])
-				return v.readBuf.Read(p)
-			}
+			copy(hdr[:], peek[16:21])
 		} else {
-			if _, err := io.ReadFull(v.r, hdr[:]); err != nil {
+			n, err := io.ReadFull(v.r, hdr[:])
+			if err != nil {
+				if n > 0 {
+					v.corrupted.Store(true)
+				}
 				return 0, err
 			}
 		}
 
 		v.paddedBlocks++
 		if v.paddedBlocks > visionMaxPaddedBlocks {
+			v.corrupted.Store(true)
 			return 0, errors.New("excessive vision padded blocks on mux/udp stream")
 		}
 		cmd := hdr[0]
 		cLen := int(binary.BigEndian.Uint16(hdr[1:3]))
 		pLen := int(binary.BigEndian.Uint16(hdr[3:5]))
 		if pLen > visionMaxPadLen {
+			v.corrupted.Store(true)
 			return 0, errors.New("excessive vision padding length on mux/udp stream")
 		}
 		if cLen > 0 {
 			v.zeroContentRun = 0
 			content := make([]byte, cLen)
 			if _, err := io.ReadFull(v.r, content); err != nil {
+				v.corrupted.Store(true)
 				return 0, err
 			}
 			v.readBuf.Write(content)
 		} else {
 			v.zeroContentRun++
 			if v.zeroContentRun > visionMaxZeroContentPacks {
+				v.corrupted.Store(true)
 				return 0, errors.New("excessive consecutive empty vision padding blocks")
 			}
 		}
 		if pLen > 0 {
 			if _, err := io.CopyN(io.Discard, v.r, int64(pLen)); err != nil {
+				v.corrupted.Store(true)
 				return 0, err
 			}
 			// Unconditionally bill and rate-limit Vision padding on UDP/XUDP streams (H-11).
 			if v.handle != nil {
 				if err := v.handle.RecordUpload(v.ctx, pLen); err != nil {
+					v.corrupted.Store(true)
 					return 0, err
 				}
 			}
@@ -968,6 +1009,7 @@ func (v *visionStreamConn) Read(p []byte) (int, error) {
 		case visionCmdEnd:
 			v.unpadding = false
 		default:
+			v.corrupted.Store(true)
 			return 0, errors.New("unexpected vision command on mux/udp stream")
 		}
 		if v.readBuf.Len() > 0 {

@@ -46,21 +46,10 @@ func NeedsMoreSniffBytes(data []byte) bool {
 	}
 
 	// Could be fragmented TLS ClientHello (handles multi-record 0x16 including recLen <= 3!).
+	// Non-TLS binary streams starting with 0x16 return complete=true, trailingPartial=false immediately (H-1).
 	if data[0] == 0x16 {
-		hs, complete, trailingPartial := reassembleTLSHandshake(data)
-		if trailingPartial || !complete {
-			return true
-		}
-		if len(hs) < 4 {
-			return true
-		}
-		if hs[0] == 0x01 {
-			hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
-			if len(hs) < 4+hsLen {
-				return true
-			}
-		}
-		return false
+		_, complete, trailingPartial := reassembleTLSHandshake(data)
+		return trailingPartial || !complete
 	}
 
 	// Could be fragmented HTTP request (prefix of an HTTP method or incomplete header block)
@@ -113,32 +102,41 @@ func ReadSniffBufferWithPrefix(r io.Reader, prefix []byte) ([]byte, error) {
 }
 
 // reassembleTLSHandshake extracts and concatenates payload bytes from consecutive TLS
-// handshake (0x16) records, reporting whether a full handshake header/body is present
-// and whether a trailing record header or body is still incomplete.
+// handshake (0x16) records, reporting whether inspection is complete (either full ClientHello
+// received OR definitively non-TLS/invalid framing that must NOT block, H-1) and whether a
+// trailing valid record header or body is still incomplete.
 func reassembleTLSHandshake(b []byte) (hs []byte, complete bool, trailingPartial bool) {
 	if len(b) == 0 || b[0] != 0x16 {
-		return nil, false, false
+		return nil, true, false
+	}
+	// Reject non-TLS streams (byte 1 != 0x03) as early as 2 bytes so random binary protocols never stall (H-1)!
+	if len(b) >= 2 && b[1] != 0x03 {
+		return nil, true, false
 	}
 	if len(b) < 5 {
 		return nil, false, true
-	}
-	if b[1] != 0x03 {
-		return nil, true, false
 	}
 
 	offset := 0
 	for offset < len(b) {
 		if len(b)-offset < 5 {
-			if b[offset] == 0x16 {
+			if b[offset] == 0x16 && (len(b)-offset < 2 || b[offset+1] == 0x03) {
 				trailingPartial = true
+			} else {
+				// Trailing non-TLS bytes: stop buffering immediately.
+				complete = true
 			}
 			break
 		}
 		if b[offset] != 0x16 || b[offset+1] != 0x03 {
+			// Encountered non-handshake or non-TLS record header: stop buffering immediately (H-1).
+			complete = true
 			break
 		}
 		recLen := int(binary.BigEndian.Uint16(b[offset+3 : offset+5]))
 		if recLen <= 0 || recLen > 16384 {
+			// Invalid TLS record length: definitively non-TLS, do not stall (H-1).
+			complete = true
 			break
 		}
 		start := offset + 5
@@ -151,18 +149,21 @@ func reassembleTLSHandshake(b []byte) (hs []byte, complete bool, trailingPartial
 		hs = append(hs, b[start:end]...)
 		offset = end
 		if len(hs) >= MaxSniffBytes {
+			complete = true
 			break
 		}
 	}
 
-	if len(hs) >= 4 && hs[0] == 0x01 {
-		hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
-		if len(hs) >= 4+hsLen {
+	if !complete && !trailingPartial && len(hs) >= 4 {
+		if hs[0] == 0x01 {
+			hsLen := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
+			if len(hs) >= 4+hsLen {
+				complete = true
+			}
+		} else {
+			// Non-ClientHello handshake message: no need to keep buffering.
 			complete = true
 		}
-	} else if len(hs) >= 4 && hs[0] != 0x01 {
-		// Non-ClientHello handshake message: no need to keep buffering.
-		complete = true
 	}
 	return hs, complete, trailingPartial
 }

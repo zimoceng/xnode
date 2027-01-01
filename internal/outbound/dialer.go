@@ -113,7 +113,8 @@ func (d *Dialer) DialTCP(ctx context.Context, host string, port int) (net.Conn, 
 				if d.DNS == nil {
 					return nil, fmt.Errorf("%w: cannot verify chain target %s without DNS", ErrBlockedBySSRF, host)
 				}
-				ips, rErr := d.DNS.ResolveAll(ctx, host)
+				// Dual-stack full resolution prevents a domain with public A + private AAAA (::1) from bypassing BlockPrivate (M-8)!
+				ips, rErr := d.DNS.ResolveAllDualStack(ctx, host)
 				if rErr != nil {
 					return nil, fmt.Errorf("%w: chain target %s pre-resolution failed (fail-closed): %v", ErrBlockedBySSRF, host, rErr)
 				}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"xiaov2b-node/internal/audit"
@@ -230,6 +231,15 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn) {
 			break
 		}
 		if rerr != nil {
+			// NEVER leak a valid user's 56-byte SHA-224 password hash to FallbackAddr on truncated read (M-6)!
+			if total >= hashHexLen {
+				s.mu.RLock()
+				_, validHash := s.users[string(initBuf[:hashHexLen])]
+				s.mu.RUnlock()
+				if validHash {
+					return
+				}
+			}
 			if total > 0 && s.deps.NodeConfig.FallbackAddr != "" {
 				s.serveFallback(ctx, tlsConn, initBuf[:total])
 			}
@@ -313,8 +323,12 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 		idle = 2 * time.Minute
 	}
 
-	var writeMu sync.Mutex
-	var wg sync.WaitGroup
+	var (
+		writeMu    sync.Mutex
+		wg         sync.WaitGroup
+		lastActive atomic.Int64
+	)
+	lastActive.Store(time.Now().UnixNano())
 	wg.Add(2)
 
 	// Client -> Target UDP (Trojan UDP frame: [ATYP+ADDR+PORT] [Len:2] [\r\n] [Payload])
@@ -328,10 +342,18 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 		}()
 		for {
 			_ = clientConn.SetReadDeadline(time.Now().Add(idle))
+			// Peek 1 byte first so a read timeout when idle ONLY continues if zero bytes of a frame were consumed!
+			if _, err := br.Peek(1); err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idle {
+					continue
+				}
+				return
+			}
 			addr, err := protocol.ReadSocks5Addr(br)
 			if err != nil {
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 			var hdr [4]byte
 			if _, err := io.ReadFull(br, hdr[:]); err != nil {
 				return
@@ -375,8 +397,12 @@ func (s *Server) handleUDP(ctx context.Context, clientConn net.Conn, br *bufio.R
 			_ = udpConn.SetReadDeadline(time.Now().Add(idle))
 			n, fromAddr, err := udpConn.ReadFromUDP(buf)
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idle {
+					continue
+				}
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 			if n > 65535 {
 				continue
 			}

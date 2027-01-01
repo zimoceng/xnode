@@ -252,3 +252,76 @@ func TestM5_TwoPassCNAMEAndQDCountValidation(t *testing.T) {
 		t.Fatalf("M-5 REGRESSION: QDCOUNT==0 on NOERROR must be rejected")
 	}
 }
+
+// M-8: ResolveAllDualStack MUST query both A and AAAA even under Strategy=prefer_ipv4 so a dual-stack
+// domain with public A + loopback ::1 AAAA cannot bypass SOCKS5 chain SSRF filtering!
+func TestM8_ResolveAllDualStackQueriesBothFamilies(t *testing.T) {
+	dualSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dualSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := dualSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			var req dnsmessage.Message
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Questions) == 0 {
+				continue
+			}
+			q := req.Questions[0]
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID: req.Header.ID, Response: true, RecursionDesired: true, RecursionAvailable: true,
+					RCode: dnsmessage.RCodeSuccess,
+				},
+				Questions: []dnsmessage.Question{q},
+			}
+			if q.Type == dnsmessage.TypeA {
+				resp.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{93, 184, 216, 34}},
+				}}
+			} else if q.Type == dnsmessage.TypeAAAA {
+				var loop6 [16]byte
+				loop6[15] = 1
+				resp.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AAAAResource{AAAA: loop6},
+				}}
+			}
+			if wire, err := resp.Pack(); err == nil {
+				_, _ = dualSrv.WriteToUDP(wire, addr)
+			}
+		}
+	}()
+
+	router, err := NewRouter(config.DNSConfig{
+		Strategy: "prefer_ipv4",
+		Servers:  []string{dualSrv.LocalAddr().String()},
+		Timeout:  "2s",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ips, err := router.ResolveAllDualStack(context.Background(), "dual-ssrf.example.com")
+	if err != nil {
+		t.Fatalf("ResolveAllDualStack: %v", err)
+	}
+	sawV4, sawV6 := false, false
+	for _, ip := range ips {
+		if ip.String() == "93.184.216.34" {
+			sawV4 = true
+		}
+		if ip.String() == "::1" {
+			sawV6 = true
+		}
+	}
+	if !sawV4 || !sawV6 {
+		t.Fatalf("M-8 REGRESSION: ResolveAllDualStack missed a family under prefer_ipv4! got=%v", ips)
+	}
+}

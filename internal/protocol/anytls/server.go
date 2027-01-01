@@ -50,8 +50,8 @@ const (
 	uotV2MagicHost         = "sp.v2.udp-over-tcp.arpa"
 	maxStreamsPerSession   = 256
 	streamQueueCap         = 256
-	streamMaxBufferedBytes = 1 << 20 // 1 MiB per-stream byte budget
-	streamPushBackpressure = 50 * time.Millisecond
+	streamMaxBufferedBytes = 1 << 20                // 1 MiB per-stream byte budget
+	streamPushBackpressure = 500 * time.Millisecond // accommodates <=5Mbps speed-limited uploads (M-2)
 	frameWriteTimeout      = 30 * time.Second
 
 	// UoT v2 per-packet Socksaddr ATYP values (SagerNet/sing uot.AddrParser; distinct from stream header RFC 1928!)
@@ -245,12 +245,14 @@ type anytlsStream struct {
 	abortOnce    sync.Once
 	abortErrMu   sync.Mutex
 	abortErr     error
+	onAbortFn    func()
 	buffered     atomic.Int64
 	pending      []byte
 	deadlineMu   sync.Mutex
 	deadlineCap  int64        // optional monotonic upper bound on readDeadline (unix nanos)
 	readDeadline atomic.Int64 // unix nanos; 0 = no deadline
 	deadlineWake chan struct{}
+	spaceWake    chan struct{} // event-driven backpressure wakeup (eliminates 1ms busy-sleep, M-2)
 }
 
 func newAnytlsStream() *anytlsStream {
@@ -259,6 +261,29 @@ func newAnytlsStream() *anytlsStream {
 		eofCh:        make(chan struct{}),
 		abortCh:      make(chan struct{}),
 		deadlineWake: make(chan struct{}, 1),
+		spaceWake:    make(chan struct{}, 1),
+	}
+}
+
+func (st *anytlsStream) SetOnAbort(fn func()) {
+	st.abortErrMu.Lock()
+	alreadyAborted := false
+	select {
+	case <-st.abortCh:
+		alreadyAborted = true
+	default:
+		st.onAbortFn = fn
+	}
+	st.abortErrMu.Unlock()
+	if alreadyAborted && fn != nil {
+		fn()
+	}
+}
+
+func (st *anytlsStream) signalSpace() {
+	select {
+	case st.spaceWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -288,7 +313,8 @@ func (st *anytlsStream) Push(data []byte) bool {
 		}
 	}
 
-	// Brief bounded backpressure so normal uploads during DialTCP / speed-limit / DNS never prematurely abort!
+	// Event-driven bounded backpressure (no 1ms sleep spinning!) so rate-limited uploads
+	// during DialTCP / RecordUpload / DNS never prematurely abort (M-2).
 	timer := time.NewTimer(streamPushBackpressure)
 	defer timer.Stop()
 	for {
@@ -301,21 +327,22 @@ func (st *anytlsStream) Push(data []byte) bool {
 				return false
 			case <-st.eofCh:
 				return false
+			case <-st.spaceWake:
 			case <-timer.C:
 				st.Abort(errStreamAborted)
 				return false
 			}
+			continue
 		}
 		select {
 		case <-st.abortCh:
 			return false
 		case <-st.eofCh:
 			return false
+		case <-st.spaceWake:
 		case <-timer.C:
 			st.Abort(errStreamAborted)
 			return false
-		default:
-			time.Sleep(time.Millisecond)
 		}
 	}
 }
@@ -379,6 +406,7 @@ func (st *anytlsStream) Read(p []byte) (int, error) {
 		n := copy(p, st.pending)
 		st.pending = st.pending[n:]
 		st.buffered.Add(-int64(n))
+		st.signalSpace()
 		return n, nil
 	}
 	for {
@@ -396,6 +424,7 @@ func (st *anytlsStream) Read(p []byte) (int, error) {
 			if n < len(chunk) {
 				st.pending = chunk[n:]
 			}
+			st.signalSpace()
 			return n, nil
 		default:
 		}
@@ -427,6 +456,7 @@ func (st *anytlsStream) Read(p []byte) (int, error) {
 			if n < len(chunk) {
 				st.pending = chunk[n:]
 			}
+			st.signalSpace()
 			return n, nil
 		case <-st.eofCh:
 			if timer != nil {
@@ -441,6 +471,7 @@ func (st *anytlsStream) Read(p []byte) (int, error) {
 				if n < len(chunk) {
 					st.pending = chunk[n:]
 				}
+				st.signalSpace()
 				return n, nil
 			default:
 				return 0, io.EOF
@@ -464,11 +495,20 @@ func (st *anytlsStream) CloseEOF() {
 
 // Abort immediately terminates the stream with a non-EOF error (overflow, eviction, target error).
 func (st *anytlsStream) Abort(err error) {
+	if err == nil {
+		err = errStreamAborted
+	}
+	var cb func()
 	st.abortOnce.Do(func() {
 		st.abortErrMu.Lock()
 		st.abortErr = err
+		cb = st.onAbortFn
+		st.onAbortFn = nil
 		st.abortErrMu.Unlock()
 		close(st.abortCh)
+		if cb != nil {
+			cb()
+		}
 	})
 }
 
@@ -777,6 +817,8 @@ func (s *Server) handleStream(
 		return
 	}
 	defer targetConn.Close()
+	// Close targetConn immediately if stream aborts (overflow/eviction) so stalled targetConn.Write unblocks (M-2).
+	st.SetOnAbort(func() { _ = targetConn.Close() })
 
 	if clientVer >= 2 {
 		if err := writeFrame(sessConn, writeMu, cmdSYNACK, sid, nil); err != nil {
@@ -792,8 +834,8 @@ func (s *Server) handleStream(
 
 	var (
 		wg                sync.WaitGroup
+		tgtReadDLMu       sync.Mutex
 		clientFIN         atomic.Bool
-		clientFINDeadline atomic.Int64
 		targetFIN         atomic.Bool
 		targetFINDeadline atomic.Int64
 	)
@@ -850,17 +892,18 @@ func (s *Server) handleStream(
 			if rErr != nil {
 				// ONLY half-close TCP cleanly on genuine client cmdFIN (io.EOF); abort hard on overflow/eviction (CR-3)!
 				if errors.Is(rErr, io.EOF) {
-					grace := time.Now().Add(15 * time.Second)
-					if idle > 0 && idle < 15*time.Second {
-						grace = time.Now().Add(idle)
+					finIdle := 15 * time.Second
+					if idle > 0 && idle < finIdle {
+						finIdle = idle
 					}
-					clientFINDeadline.Store(grace.UnixNano())
+					// Use sliding 15s idle timeout (not fixed wall-clock cutoff) so active half-closed downloads survive (M-1)!
+					tgtReadDLMu.Lock()
 					clientFIN.Store(true)
+					_ = targetConn.SetReadDeadline(time.Now().Add(finIdle))
+					tgtReadDLMu.Unlock()
 					if tc, ok := targetConn.(*net.TCPConn); ok {
 						_ = tc.CloseWrite()
 					}
-					// Cap lingering target response read after client FIN so abandoned streams don't linger 5m (M-11).
-					_ = targetConn.SetReadDeadline(grace)
 				} else {
 					_ = targetConn.Close()
 				}
@@ -874,13 +917,15 @@ func (s *Server) handleStream(
 		defer wg.Done()
 		buf := make([]byte, 16*1024)
 		for {
-			if clientFIN.Load() {
-				if dl := clientFINDeadline.Load(); dl > 0 {
-					_ = targetConn.SetReadDeadline(time.Unix(0, dl))
-				}
-			} else if idle > 0 {
-				_ = targetConn.SetReadDeadline(time.Now().Add(idle))
+			tgtReadDLMu.Lock()
+			rdIdle := idle
+			if clientFIN.Load() && (rdIdle == 0 || rdIdle > 15*time.Second) {
+				rdIdle = 15 * time.Second
 			}
+			if rdIdle > 0 {
+				_ = targetConn.SetReadDeadline(time.Now().Add(rdIdle))
+			}
+			tgtReadDLMu.Unlock()
 			n, rErr := targetConn.Read(buf)
 			if n > 0 {
 				if wErr := handle.RecordDownload(ctx, n); wErr != nil {

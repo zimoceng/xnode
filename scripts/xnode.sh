@@ -28,7 +28,7 @@ ok()    { echo -e "${GREEN}[OK]${PLAIN} $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${PLAIN} $*" >&2; }
 err()   { echo -e "${RED}[ERROR]${PLAIN} $*" >&2; }
 
-# 脚本级临时文件清理器（捕获 EXIT/INT/TERM，杜绝 Ctrl+C 遗留明文密钥临时文件，H-3）
+# 脚本级临时文件清理器（捕获 EXIT/INT/TERM 且信号处理显式退出，杜绝 Ctrl+C 遗留明文密钥临时文件，H-3/H-4）
 CLEANUP_PATHS=()
 register_cleanup() {
   CLEANUP_PATHS+=("$1")
@@ -41,7 +41,12 @@ cleanup_all() {
     fi
   done
 }
-trap cleanup_all EXIT INT TERM
+install_cleanup_traps() {
+  trap cleanup_all EXIT
+  trap 'cleanup_all; exit 130' INT
+  trap 'cleanup_all; exit 143' TERM
+}
+install_cleanup_traps
 
 if [[ ! "${GH_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   err "非法的 XNODE_REPO 环境变量: ${GH_REPO}（必须为 owner/repo 格式）"
@@ -288,7 +293,7 @@ add chain inet xnode_hy2 ${hop_chain}
 flush chain inet xnode_hy2 ${hop_chain}
 add rule inet xnode_hy2 ${hop_chain} iifname "${iface}" udp dport ${start_p}-${end_p} redirect to :${tgt_p}
 EOF
-        if ! nft list chain inet xnode_hy2 prerouting 2>/dev/null | grep -q "jump ${hop_chain}"; then
+        if ! nft list chain inet xnode_hy2 prerouting 2>/dev/null | grep -Eq "(^|[[:space:]])jump[[:space:]]+${hop_chain}([[:space:]]|\$)"; then
           nft add rule inet xnode_hy2 prerouting jump "${hop_chain}"
         fi
         ok "已通过 nftables 幂等应用双栈 Hysteria2 UDP 端口跳跃规则 (${start_p}-${end_p} -> ${tgt_p}，独立链 ${hop_chain})"
@@ -479,17 +484,26 @@ detect_gomemlimit() {
   fi
 }
 
-# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（兼容 nodes: []、0 缩进 "- name:" 及 nodes: 不在文件末尾，M-14）
+# 将节点块安全插入到现有 YAML 的 nodes: 段末尾（兼容 nodes: []、0 缩进 "- name:" 及 nodes: 不在文件末尾，M-9/M-14）
 append_node_block_safely() {
   local src_file="$1"
   local block_file="$2"
   local dst_file="$3"
   awk -v blk="$block_file" '
-    BEGIN { in_nodes = 0; inserted = 0 }
+    function emit_blk(indent_zero,    line) {
+      while ((getline line < blk) > 0) {
+        if (indent_zero && substr(line, 1, 2) == "  ") {
+          print substr(line, 3)
+        } else {
+          print line
+        }
+      }
+      close(blk)
+    }
+    BEGIN { in_nodes = 0; inserted = 0; zero_indent = 0 }
     /^nodes:[[:space:]]*\[\][[:space:]]*(#.*)?$/ {
       print "nodes:"
-      while ((getline line < blk) > 0) print line
-      close(blk)
+      emit_blk(0)
       inserted = 1
       next
     }
@@ -498,24 +512,24 @@ append_node_block_safely() {
       print
       next
     }
+    in_nodes && /^-[[:space:]]/ {
+      zero_indent = 1
+    }
     in_nodes && /^[^[:space:]#-]/ {
-      while ((getline line < blk) > 0) print line
-      close(blk)
+      emit_blk(zero_indent)
       inserted = 1
       in_nodes = 0
     }
     { print }
     END {
       if (in_nodes && !inserted) {
-        while ((getline line < blk) > 0) print line
-        close(blk)
+        emit_blk(zero_indent)
         inserted = 1
       }
       if (!inserted) {
         print ""
         print "nodes:"
-        while ((getline line < blk) > 0) print line
-        close(blk)
+        emit_blk(0)
       }
     }
   ' "$src_file" > "$dst_file"
@@ -964,6 +978,20 @@ pause_menu() {
   read -rp "按回车键返回控制面板..." _
 }
 
+# 在隔离的子 Shell 内重新开启 set -euo pipefail 并挂载独立清理 trap；
+# 函数本身恒返回 0 且调用方不套 "|| true"，确保 GNU Bash 下子 Shell 内 set -e 真正生效 (H-4)
+run_menu_action() {
+  set +e
+  (
+    set -euo pipefail
+    CLEANUP_PATHS=()
+    install_cleanup_traps
+    "$@"
+  )
+  set -e
+  return 0
+}
+
 interactive_menu() {
   require_root
   while true; do
@@ -980,23 +1008,22 @@ interactive_menu() {
     echo -e "${CYAN}=================================================${PLAIN}"
     read -rp "请输入功能编号 [0-15]: " choice
     echo ""
-    # 在子 Shell 中执行菜单动作，既保持函数内部 set -e 生效，又避免单次失败退出交互菜单 (H-3)
     case "${choice}" in
-      1)  ( cmd_start ) || true; pause_menu ;;
-      2)  ( cmd_stop ) || true; pause_menu ;;
-      3)  ( cmd_restart ) || true; pause_menu ;;
-      4)  ( cmd_log ) || true; pause_menu ;;
-      5)  ( cmd_wizard ) || true; pause_menu ;;
-      6)  ( cmd_edit ) || true; pause_menu ;;
-      7)  ( cmd_config ) || true; pause_menu ;;
-      8)  ( cmd_check ) || true; pause_menu ;;
-      9)  ( cmd_dns_test ) || true; pause_menu ;;
-      10) ( cmd_cert ) || true; pause_menu ;;
-      11) ( cmd_reality_key ) || true; pause_menu ;;
-      12) ( cmd_porthop ) || true; pause_menu ;;
-      13) ( cmd_report ) || true; pause_menu ;;
-      14) ( cmd_update ) || true; pause_menu ;;
-      15) ( cmd_uninstall ) || true; [[ ! -x "${BIN_PATH}" ]] && exit 0; pause_menu ;;
+      1)  run_menu_action cmd_start; pause_menu ;;
+      2)  run_menu_action cmd_stop; pause_menu ;;
+      3)  run_menu_action cmd_restart; pause_menu ;;
+      4)  run_menu_action cmd_log; pause_menu ;;
+      5)  run_menu_action cmd_wizard; pause_menu ;;
+      6)  run_menu_action cmd_edit; pause_menu ;;
+      7)  run_menu_action cmd_config; pause_menu ;;
+      8)  run_menu_action cmd_check; pause_menu ;;
+      9)  run_menu_action cmd_dns_test; pause_menu ;;
+      10) run_menu_action cmd_cert; pause_menu ;;
+      11) run_menu_action cmd_reality_key; pause_menu ;;
+      12) run_menu_action cmd_porthop; pause_menu ;;
+      13) run_menu_action cmd_report; pause_menu ;;
+      14) run_menu_action cmd_update; pause_menu ;;
+      15) run_menu_action cmd_uninstall; [[ ! -x "${BIN_PATH}" ]] && exit 0; pause_menu ;;
       0)  exit 0 ;;
       *)  warn "无效选项: ${choice}"; sleep 1 ;;
     esac

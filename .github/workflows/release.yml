@@ -37,10 +37,11 @@ jobs:
           go vet ./...
           go test -v -race -count=1 -timeout 180s ./...
 
-      - name: Check bash scripts syntax and LF line endings
+      - name: Check bash scripts syntax, shellcheck, and LF line endings
         run: |
           bash -n scripts/install.sh
           bash -n scripts/xnode.sh
+          shellcheck -S warning scripts/install.sh scripts/xnode.sh
           ! grep -rn $'\r' scripts/ configs/
 
       - name: Cross-compile static Linux binaries and generate unified SHA-256 checksums

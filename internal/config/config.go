@@ -675,6 +675,9 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
 			return fmt.Errorf("nodes[%d].panel_url %q must be a valid http(s):// URL with host", i, n.PanelURL)
 		}
+		if parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
+			return fmt.Errorf("nodes[%d].panel_url must not contain query string or fragment", i)
+		}
 		if n.PanelToken == "" {
 			return fmt.Errorf("nodes[%d].panel_token is required", i)
 		}
@@ -822,6 +825,9 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		if n.CertMode == "http" {
 			if strings.Contains(n.CertDomain, "*.") {
 				return fmt.Errorf("nodes[%d]: wildcard cert_domain %q requires cert_mode=dns (not http)", i, n.CertDomain)
+			}
+			if strings.TrimSpace(n.CertDomain) == "" && strings.Contains(n.SNI, "*.") {
+				return fmt.Errorf("nodes[%d]: wildcard sni %q requires cert_mode=dns (not http)", i, n.SNI)
 			}
 		}
 		if n.CertMode == "dns" {
