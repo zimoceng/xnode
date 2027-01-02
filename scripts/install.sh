@@ -132,6 +132,8 @@ CLI_CREATED_NEW="false"
 CONF_CREATED_NEW="false"
 UNIT_CREATED_NEW="false"
 WAS_ENABLED_BEFORE="false"
+WAS_ACTIVE_BEFORE="false"
+LAST_READY_STATUS=""
 
 service_is_ready() {
   if ! systemctl is-active --quiet "$SERVICE_NAME"; then
@@ -140,6 +142,21 @@ service_is_ready() {
   local sub=""
   sub="$(systemctl show -p SubState --value "$SERVICE_NAME" 2>/dev/null || true)"
   if [[ -n "$sub" && "$sub" != "running" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# 升级验收要求全部配置节点均就绪（日常重启允许降级运行，但升级若处于 degraded/starting 必须自动回滚，v1.1.7 P1-1）
+service_is_fully_ready() {
+  LAST_READY_STATUS=""
+  if ! service_is_ready; then
+    return 1
+  fi
+  local st=""
+  st="$(systemctl show -p StatusText --value "$SERVICE_NAME" 2>/dev/null || true)"
+  LAST_READY_STATUS="$st"
+  if [[ "$st" == degraded* || "$st" == starting* ]]; then
     return 1
   fi
   return 0
@@ -167,6 +184,9 @@ rollback_all_files_and_service() {
     mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
     systemctl daemon-reload || true
   elif [[ "$UNIT_CREATED_NEW" == "true" ]]; then
+    # 全新安装失败回滚：必须在删除 unit 文件前先 stop + disable，避免真实 systemd 残留 .wants 悬空软链
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
     rm -f "$UNIT_FILE"
     systemctl daemon-reload || true
   fi
@@ -175,24 +195,43 @@ rollback_all_files_and_service() {
   elif [[ "$CONF_CREATED_NEW" == "true" ]]; then
     rm -f "$CONF_FILE"
   fi
-  if [[ "$HAS_PREV_UNIT" != "true" && "$WAS_ENABLED_BEFORE" != "true" ]]; then
-    systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+  # 精确还原升级前的 enabled 与 active 两项独立状态，绝不将原本已停用的服务意外拉起（v1.1.7 P2-2）
+  if [[ "$HAS_PREV_UNIT" == "true" ]]; then
+    if [[ "$WAS_ENABLED_BEFORE" == "true" ]]; then
+      if ! systemctl enable "$SERVICE_NAME" >/dev/null 2>&1; then
+        echo "[ERROR] 回滚警告：恢复开机自启 (systemctl enable ${SERVICE_NAME}) 失败，请人工检查！" >&2
+      fi
+    else
+      if ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
+        echo "[ERROR] 回滚警告：恢复禁用开机自启 (systemctl disable ${SERVICE_NAME}) 失败，请人工检查！" >&2
+      fi
+    fi
   fi
   echo "[WARN] 文件恢复完成：已还原升级前的二进制/CLI/Unit/配置文件。" >&2
 
   if [[ "$HAS_PREV_BIN" == "true" ]]; then
-    local rb_ok="false"
-    if systemctl restart "$SERVICE_NAME"; then
-      sleep "$READY_SLEEP"
-      if service_is_ready; then
-        rb_ok="true"
+    if [[ "$WAS_ACTIVE_BEFORE" == "true" ]]; then
+      local rb_ok="false"
+      if systemctl restart "$SERVICE_NAME"; then
+        sleep "$READY_SLEEP"
+        if service_is_ready; then
+          rb_ok="true"
+        fi
+      fi
+      if [[ "$rb_ok" == "true" ]]; then
+        echo "[WARN] 节点就绪确认：上一版本服务已重新拉起并处于 running 就绪状态（本次升级已中止）。" >&2
+      else
+        echo "[ERROR] 节点未就绪：文件已还原，但上一版本服务未能恢复运行！请立即人工排查 journalctl -u ${SERVICE_NAME}！" >&2
+      fi
+    else
+      if systemctl stop "$SERVICE_NAME" >/dev/null 2>&1; then
+        echo "[WARN] 原服务状态已恢复：升级前服务处于停止状态，回滚后已保持停止（未意外启动）。" >&2
+      else
+        echo "[ERROR] 回滚警告：升级前服务原为停止状态，但执行 systemctl stop ${SERVICE_NAME} 失败，请人工排查！" >&2
       fi
     fi
-    if [[ "$rb_ok" == "true" ]]; then
-      echo "[WARN] 节点就绪确认：上一版本服务已重新拉起并处于 running 就绪状态（本次升级已中止）。" >&2
-    else
-      echo "[ERROR] 节点未就绪：文件已还原，但上一版本服务未能恢复运行！请立即人工排查 journalctl -u ${SERVICE_NAME}！" >&2
-    fi
+  elif [[ "$UNIT_CREATED_NEW" != "true" ]]; then
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
   fi
 }
 
@@ -205,6 +244,8 @@ on_exit() {
   exit "$rc"
 }
 trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 safe_install() {
   local mode="$1" owner="$2" group="$3" src="$4" dst="$5"
@@ -509,9 +550,13 @@ if [[ "$TEST_SANDBOX" != "true" ]]; then
   chmod 0750 "/var/lib/xiaov2b-node" "${CACHE_DIR}" "${CERT_DIR}"
 fi
 
-# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元），支持完整事务回滚
-if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
+# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元）并分别记录 enabled / active 状态
+pre_en_state="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
+if [[ "$pre_en_state" == "enabled" || "$pre_en_state" == "enabled-runtime" ]]; then
   WAS_ENABLED_BEFORE="true"
+fi
+if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  WAS_ACTIVE_BEFORE="true"
 fi
 if [[ -f "$BIN_PATH" ]]; then
   safe_install 0755 root root "$BIN_PATH" "${BIN_PATH}.prev"
@@ -652,7 +697,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 NotifyAccess=main
-TimeoutStartSec=45s
+TimeoutStartSec=180s
 User=${SERVICE_NAME}
 Group=${SERVICE_NAME}
 ExecStart=${BIN_PATH} -c ${CONF_FILE}
@@ -722,7 +767,7 @@ else
     ready_hits=0
     for _ in 1 2 3 4 5; do
       sleep "$READY_SLEEP"
-      if service_is_ready; then
+      if service_is_fully_ready; then
         ready_hits=$((ready_hits + 1))
         if (( ready_hits >= 2 )); then
           restart_ok="true"
@@ -735,6 +780,9 @@ else
   fi
 
   if [[ "$restart_ok" != "true" ]]; then
+    if [[ "$LAST_READY_STATUS" == degraded* || "$LAST_READY_STATUS" == starting* ]]; then
+      echo "[ERROR] 升级验收未通过：服务处于降级/未全就绪状态 (${LAST_READY_STATUS})，触发自动回滚！" >&2
+    fi
     exit 1
   fi
   UPGRADE_COMMITTED="true"

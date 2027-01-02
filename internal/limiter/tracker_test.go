@@ -324,3 +324,31 @@ func Test05_SelfAliveDeductionExpiresAfterTTL(t *testing.T) {
 		t.Fatalf("#5 REGRESSION: stale self-deduction masked another node past selfAliveTTL!")
 	}
 }
+
+// v1.1.7 review P2: dropping from 2 local IPs to 1 local IP while continuing periodic /alive
+// pushes MUST let the old peak=2 expire after selfAliveTTL rather than refreshing it forever!
+func TestSelfAlivePeakDecaysOnLowerCount(t *testing.T) {
+	m := NewManager(Options{EnforceDeviceLimit: true, MaxConns: 100, MaxConnsPerUser: 10})
+	m.selfAliveTTL = 80 * time.Millisecond
+	m.SyncUsers([]UserSpec{{ID: 42, UUID: "u42", DeviceLimit: 2}})
+
+	h1, err := m.RegisterConn("u42", "198.51.100.1:1000", &stubCloser{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h1.Release()
+
+	// Previously had 2 local IPs on this node, then dropped to 1 local IP + 1 IP on Node B (remote=2).
+	m.ConfirmAliveReported(map[int]int{42: 2})
+	m.UpdateRemoteAlive(map[int]int{42: 2})
+
+	time.Sleep(45 * time.Millisecond)
+	// Periodic push reports only 1 local IP; peak=2 still graces briefly without extending peakAt.
+	m.ConfirmAliveReported(map[int]int{42: 1})
+	time.Sleep(55 * time.Millisecond)
+	// Total elapsed > 80ms since peak=2 -> peak MUST have decayed to 1, so Node B's 1 slot is visible!
+	m.ConfirmAliveReported(map[int]int{42: 1})
+	if err := m.CheckDeviceLimit("u42", "198.51.100.9:2000"); err == nil {
+		t.Fatalf("stale peak=2 did not decay after TTL, masking Node B's active device!")
+	}
+}

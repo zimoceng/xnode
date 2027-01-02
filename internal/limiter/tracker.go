@@ -116,6 +116,13 @@ func (u *userState) waitLimit(ctx context.Context, lim *rate.Limiter, n int) err
 
 const defaultSelfAliveTTL = 3 * time.Minute
 
+type selfAliveEntry struct {
+	count      int       // latest confirmed local IP count
+	reportedAt time.Time // when count was confirmed
+	peakCount  int       // optional higher prior local IP count decaying on its own timestamp
+	peakAt     time.Time // NEVER refreshed on lower count so peak expires cleanly after TTL
+}
+
 // Manager tracks per-node isolated user traffic, speed limits, device limits,
 // hard connection caps, and instant eviction with zero zombie races and zero billing loss.
 type Manager struct {
@@ -124,26 +131,33 @@ type Manager struct {
 	localConns  atomic.Int64
 	nextConnID  atomic.Uint64
 
-	mu             sync.RWMutex
-	users          map[string]*userState // uuid -> state
-	remoteAlive    map[int]int           // uid -> global alive IP count from panel alivelist
-	lastReportedIP map[int]int           // uid -> local IP count last confirmed pushed by THIS node
-	lastReportedAt time.Time             // when lastReportedIP was confirmed via /alive
-	selfAliveTTL   time.Duration         // expire stale self-deduction so other nodes are not masked (#5)
+	mu           sync.RWMutex
+	users        map[string]*userState  // uuid -> state
+	remoteAlive  map[int]int            // uid -> global alive IP count from panel alivelist
+	lastReported map[int]selfAliveEntry // uid -> per-user local IP count last confirmed pushed by THIS node
+	selfAliveTTL time.Duration          // expire stale self-deduction so other nodes are not masked (#5)
 
 	retiredMu      sync.Mutex
 	retiredTraffic map[int][2]int64 // traffic salvaged from evicted/removed users (P1-2)
 }
 
 func (m *Manager) selfReportedLocked(uid int, now time.Time) int {
+	entry, ok := m.lastReported[uid]
+	if !ok {
+		return 0
+	}
 	ttl := m.selfAliveTTL
 	if ttl <= 0 {
 		ttl = defaultSelfAliveTTL
 	}
-	if !m.lastReportedAt.IsZero() && now.Sub(m.lastReportedAt) > ttl {
-		return 0
+	eff := 0
+	if entry.count > 0 && (entry.reportedAt.IsZero() || now.Sub(entry.reportedAt) <= ttl) {
+		eff = entry.count
 	}
-	return m.lastReportedIP[uid]
+	if entry.peakCount > eff && !entry.peakAt.IsZero() && now.Sub(entry.peakAt) <= ttl {
+		eff = entry.peakCount
+	}
+	return eff
 }
 
 // MaxConns returns the configured hard global connection cap (0 = unlimited).
@@ -157,7 +171,7 @@ func NewManager(opts Options) *Manager {
 		opts:           opts,
 		users:          make(map[string]*userState, 512),
 		remoteAlive:    make(map[int]int),
-		lastReportedIP: make(map[int]int),
+		lastReported:   make(map[int]selfAliveEntry),
 		retiredTraffic: make(map[int][2]int64),
 	}
 	if opts.GlobalActiveConns != nil {
@@ -329,13 +343,29 @@ func (m *Manager) IsActive(uuid string) bool {
 }
 
 // UpdateRemoteAlive updates cluster-wide alive IP counts from UniProxy/alivelist.
-// Accepts empty non-nil map cleanly so cluster count returning to 0 clears stale entries (P1-4).
+// Accepts empty non-nil map cleanly so cluster count returning to 0 clears stale entries (P1-4),
+// and explicitly retires per-user local self-deduction whenever the panel reports 0 (or clamps it
+// down when cluster total drops below our old reported count, v1.1.7 P2-1).
 func (m *Manager) UpdateRemoteAlive(alive map[int]int) {
 	if alive == nil {
 		return
 	}
 	m.mu.Lock()
 	m.remoteAlive = alive
+	for uid, entry := range m.lastReported {
+		rem := alive[uid]
+		if rem <= 0 {
+			delete(m.lastReported, uid)
+		} else {
+			if entry.count > rem {
+				entry.count = rem
+			}
+			if entry.peakCount > rem {
+				entry.peakCount = rem
+			}
+			m.lastReported[uid] = entry
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -500,15 +530,49 @@ func (m *Manager) SnapshotAlivePending(nodeID int) (alive map[int][]string, self
 	return alive, selfCounts, onlineUsers
 }
 
-// ConfirmAliveReported records local IP counts after a successful /alive push so subsequent
-// cluster device_limit checks deduct this node's own reported IPs accurately (M-8, #5).
+// ConfirmAliveReported records per-user local IP counts after a successful /alive push so
+// subsequent cluster device_limit checks deduct this node's own reported IPs accurately (M-8, #5).
+// Because UniProxy /alive only carries currently-online users, omitting a recently-disconnected user
+// while other users remain online does NOT wipe that user's prior self-deduction until either
+// UpdateRemoteAlive observes cluster count dropping to 0 or selfAliveTTL expires (v1.1.7 P2-1).
 func (m *Manager) ConfirmAliveReported(selfCounts map[int]int) {
-	if selfCounts == nil {
-		selfCounts = make(map[int]int)
+	now := time.Now()
+	ttl := m.selfAliveTTL
+	if ttl <= 0 {
+		ttl = defaultSelfAliveTTL
 	}
 	m.mu.Lock()
-	m.lastReportedIP = selfCounts
-	m.lastReportedAt = time.Now()
+	for uid, entry := range m.lastReported {
+		curFresh := entry.count > 0 && (entry.reportedAt.IsZero() || now.Sub(entry.reportedAt) <= ttl)
+		pkFresh := entry.peakCount > 0 && !entry.peakAt.IsZero() && now.Sub(entry.peakAt) <= ttl
+		if !curFresh && !pkFresh {
+			delete(m.lastReported, uid)
+			continue
+		}
+		if !pkFresh && entry.peakCount > 0 {
+			entry.peakCount = 0
+			entry.peakAt = time.Time{}
+			m.lastReported[uid] = entry
+		}
+	}
+	for uid, cnt := range selfCounts {
+		if cnt <= 0 {
+			continue
+		}
+		prev := m.lastReported[uid]
+		next := selfAliveEntry{count: cnt, reportedAt: now}
+		// Preserve a still-fresh higher prior count WITHOUT refreshing its peakAt timestamp so
+		// multi-IP -> fewer-IP transitions gracefully bridge one panel refresh then expire after TTL.
+		if prev.peakCount > cnt && !prev.peakAt.IsZero() && now.Sub(prev.peakAt) <= ttl {
+			next.peakCount = prev.peakCount
+			next.peakAt = prev.peakAt
+		}
+		if prev.count > cnt && prev.count > next.peakCount && !prev.reportedAt.IsZero() && now.Sub(prev.reportedAt) <= ttl {
+			next.peakCount = prev.count
+			next.peakAt = prev.reportedAt
+		}
+		m.lastReported[uid] = next
+	}
 	m.mu.Unlock()
 }
 

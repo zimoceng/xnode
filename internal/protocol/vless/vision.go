@@ -868,6 +868,24 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 	peerActive := func() bool {
 		return lastActivity != nil && idleTimeout > 0 && time.Since(time.Unix(0, lastActivity.Load())) < idleTimeout
 	}
+	// Bound each unlimited io.CopyN read deadline to a progress-check step strictly shorter than
+	// idleTimeout so low-rate one-way streams (< 128 KiB per idleTimeout) surface partial progress
+	// and refresh lastActivity well before the quiet peer's idle deadline expires (v1.1.7 P1-4).
+	// High-throughput transfers fill 128 KiB in milliseconds and stay on Linux splice(2) zero-copy!
+	readStep := idleTimeout
+	if idleTimeout > 0 {
+		step := idleTimeout / 4
+		if step > 15*time.Second {
+			step = 15 * time.Second
+		}
+		if step < 50*time.Millisecond {
+			step = 50 * time.Millisecond
+		}
+		if step < readStep {
+			readStep = step
+		}
+	}
+
 	var copyBuf []byte
 	for {
 		if idleTimeout > 0 {
@@ -882,7 +900,11 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 					rem = idleTimeout
 				}
 			}
-			_ = src.SetReadDeadline(now.Add(rem))
+			wait := rem
+			if !handle.HasSpeedLimit() && wait > readStep {
+				wait = readStep
+			}
+			_ = src.SetReadDeadline(now.Add(wait))
 			_ = dst.SetWriteDeadline(now.Add(idleTimeout + 60*time.Second))
 		} else {
 			_ = src.SetReadDeadline(time.Time{})
@@ -922,14 +944,18 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 			if limErr != nil {
 				return limErr
 			}
+			// Refresh activity after rate-limiter pacing WaitN so heavily throttled transfers
+			// are never falsely killed by the quiet peer's idle check.
+			touch()
 			if idleTimeout > 0 {
 				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
 			} else {
-				_ = dst.SetWriteDeadline(time.Now().Add(60 * time.Second))
+				_ = dst.SetWriteDeadline(time.Time{})
 			}
 			if _, wErr := dst.Write(copyBuf[:n]); wErr != nil {
 				return wErr
 			}
+			touch()
 		}
 		if rErr != nil {
 			if isTimeoutErr(rErr) && peerActive() {

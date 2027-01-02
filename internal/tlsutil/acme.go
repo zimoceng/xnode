@@ -58,6 +58,7 @@ type CertInfo struct {
 	Domain   string
 	CertPath string
 	KeyPath  string
+	Source   string // "bundle", "legacy", or "prev_bundle" when Exists is true
 	Subject  string
 	Issuer   string
 	NotAfter time.Time
@@ -259,33 +260,156 @@ func CertPathsForDomain(certDir, primaryDomain string) (certPath, keyPath string
 	return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
 }
 
-// InspectStoredCert reads a stored certificate for status display without triggering issuance.
-func InspectStoredCert(certDir, primaryDomain string) CertInfo {
+func certStoragePaths(certDir, primaryDomain string) (certPath, keyPath, bundlePath, prevBundlePath string) {
 	cp, kp := CertPathsForDomain(certDir, primaryDomain)
+	base := strings.TrimSuffix(cp, ".crt")
+	return cp, kp, base + ".bundle.pem", base + ".prev.bundle.pem"
+}
+
+type storedCertCandidate struct {
+	source string
+	path   string
+	cert   tls.Certificate
+	leaf   *x509.Certificate
+}
+
+// selectStoredCertReadOnly evaluates stored certificate candidates in the EXACT priority order
+// used at runtime: primary atomic bundle -> legacy fullchain/privkey -> previous-generation bundle.
+// When verifyDomains is non-empty, only unexpired certs matching all SANs qualify (runtime load);
+// when verifyDomains is nil (status inspection), unexpired keypairs are preferred and any parseable
+// expired keypair is still surfaced so CLI diagnostics report expiry instead of NOT_ISSUED_YET (P2-3).
+func selectStoredCertReadOnly(certPath, keyPath, bundlePath, prevBundlePath string, verifyDomains []string) (selected *storedCertCandidate, anyFileExists bool, firstErr error) {
+	type probeSpec struct {
+		source string
+		path   string
+		load   func() (tls.Certificate, error)
+		exists func() bool
+	}
+	fileExists := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		_, err := os.Stat(p)
+		return err == nil
+	}
+	specs := []probeSpec{
+		{
+			source: "bundle",
+			path:   bundlePath,
+			load:   func() (tls.Certificate, error) { return loadBundlePEM(bundlePath) },
+			exists: func() bool { return fileExists(bundlePath) },
+		},
+		{
+			source: "legacy",
+			path:   certPath,
+			load:   func() (tls.Certificate, error) { return tls.LoadX509KeyPair(certPath, keyPath) },
+			exists: func() bool { return fileExists(certPath) },
+		},
+		{
+			source: "prev_bundle",
+			path:   prevBundlePath,
+			load:   func() (tls.Certificate, error) { return loadBundlePEM(prevBundlePath) },
+			exists: func() bool { return fileExists(prevBundlePath) },
+		},
+	}
+
+	now := time.Now()
+	var expiredFallback *storedCertCandidate
+	for _, sp := range specs {
+		if sp.path == "" || !sp.exists() {
+			continue
+		}
+		anyFileExists = true
+		cert, err := sp.load()
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if len(cert.Certificate) == 0 {
+			if firstErr == nil {
+				firstErr = errors.New("empty certificate chain")
+			}
+			continue
+		}
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		cert.Leaf = leaf
+
+		validTime := !now.Before(leaf.NotBefore) && !now.After(leaf.NotAfter)
+		if len(verifyDomains) > 0 {
+			if !validTime {
+				continue
+			}
+			domOK := true
+			for _, dom := range verifyDomains {
+				if strings.HasPrefix(dom, "*.") {
+					probeHost := "_." + strings.TrimPrefix(dom, "*.")
+					if err := leaf.VerifyHostname(probeHost); err != nil {
+						domOK = false
+						break
+					}
+				} else if err := leaf.VerifyHostname(dom); err != nil {
+					domOK = false
+					break
+				}
+			}
+			if !domOK {
+				continue
+			}
+			return &storedCertCandidate{source: sp.source, path: sp.path, cert: cert, leaf: leaf}, true, nil
+		}
+
+		// Status inspection mode (verifyDomains == nil): prefer unexpired match, fall back to expired.
+		cand := &storedCertCandidate{source: sp.source, path: sp.path, cert: cert, leaf: leaf}
+		if validTime {
+			return cand, true, nil
+		}
+		if expiredFallback == nil {
+			expiredFallback = cand
+		}
+	}
+	return expiredFallback, anyFileExists, firstErr
+}
+
+// InspectStoredCert reads a stored certificate for status display without triggering issuance,
+// using the exact same priority order (bundle -> legacy -> prev_bundle) as runtime loading (P2-3).
+func InspectStoredCert(certDir, primaryDomain string) CertInfo {
+	cp, kp, bp, pbp := certStoragePaths(certDir, primaryDomain)
 	info := CertInfo{
 		Domain:   primaryDomain,
 		CertPath: cp,
 		KeyPath:  kp,
 	}
-	raw, err := os.ReadFile(cp)
-	if err != nil {
+	cand, anyExists, firstErr := selectStoredCertReadOnly(cp, kp, bp, pbp, nil)
+	if cand != nil {
+		info.Exists = true
+		info.Source = cand.source
+		info.CertPath = cand.path
+		if cand.source != "legacy" {
+			info.KeyPath = cand.path
+		}
+		info.Subject = cand.leaf.Subject.CommonName
+		info.Issuer = cand.leaf.Issuer.CommonName
+		info.NotAfter = cand.leaf.NotAfter
+		info.DaysLeft = int(time.Until(cand.leaf.NotAfter).Hours() / 24)
+		return info
+	}
+	if !anyExists {
 		return info
 	}
 	info.Exists = true
-	block, _ := pem.Decode(raw)
-	if block == nil {
-		info.ParseErr = "invalid PEM"
+	if firstErr != nil {
+		info.ParseErr = firstErr.Error()
 		return info
 	}
-	leaf, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		info.ParseErr = err.Error()
-		return info
-	}
-	info.Subject = leaf.Subject.CommonName
-	info.Issuer = leaf.Issuer.CommonName
-	info.NotAfter = leaf.NotAfter
-	info.DaysLeft = int(time.Until(leaf.NotAfter).Hours() / 24)
+	info.ParseErr = "invalid PEM"
 	return info
 }
 
@@ -349,15 +473,14 @@ func NewACMEManager(opts ACMEOptions) (*ACMEManager, error) {
 	}
 
 	primary := opts.Domains[0]
-	cp, kp := CertPathsForDomain(opts.CertDir, primary)
-	base := strings.TrimSuffix(cp, ".crt")
+	cp, kp, bp, pbp := certStoragePaths(opts.CertDir, primary)
 	return &ACMEManager{
 		opts:           opts,
 		primary:        primary,
 		certPath:       cp,
 		keyPath:        kp,
-		bundlePath:     base + ".bundle.pem",
-		prevBundlePath: base + ".prev.bundle.pem",
+		bundlePath:     bp,
+		prevBundlePath: pbp,
 		acctPath:       filepath.Join(filepath.Clean(opts.CertDir), "account.key"),
 		logger:         logger.With("component", "acme", "mode", mode, "domain", primary),
 	}, nil
@@ -498,30 +621,19 @@ func (m *ACMEManager) validateDiskCert(cert tls.Certificate) (*tls.Certificate, 
 }
 
 // loadValidDiskCert loads the single-file atomic bundle first (immune to mid-rename key/cert
-// tearing, #9), then falls back to legacy .crt/.key and finally to the preserved previous generation.
+// tearing, #9), then falls back to legacy .crt/.key and finally to the preserved previous generation,
+// sharing the exact selection order with InspectStoredCert (P2-3).
 func (m *ACMEManager) loadValidDiskCert() (*tls.Certificate, *x509.Certificate, bool) {
-	if m.bundlePath != "" {
-		if cert, err := loadBundlePEM(m.bundlePath); err == nil {
-			if c, leaf, ok := m.validateDiskCert(cert); ok {
-				return c, leaf, true
-			}
-		}
+	cand, _, _ := selectStoredCertReadOnly(m.certPath, m.keyPath, m.bundlePath, m.prevBundlePath, m.opts.Domains)
+	if cand == nil {
+		return nil, nil, false
 	}
-	if cert, err := tls.LoadX509KeyPair(m.certPath, m.keyPath); err == nil {
-		if c, leaf, ok := m.validateDiskCert(cert); ok {
-			return c, leaf, true
-		}
+	if cand.source == "prev_bundle" {
+		m.logger.Warn("loaded previous generation ACME certificate bundle after primary cert check failed",
+			"expires", cand.leaf.NotAfter.Format(time.RFC3339))
 	}
-	if m.prevBundlePath != "" {
-		if cert, err := loadBundlePEM(m.prevBundlePath); err == nil {
-			if c, leaf, ok := m.validateDiskCert(cert); ok {
-				m.logger.Warn("loaded previous generation ACME certificate bundle after primary cert check failed",
-					"expires", leaf.NotAfter.Format(time.RFC3339))
-				return c, leaf, true
-			}
-		}
-	}
-	return nil, nil, false
+	c := cand.cert
+	return &c, cand.leaf, true
 }
 
 func (m *ACMEManager) obtainAndSave(ctx context.Context) (*tls.Certificate, *x509.Certificate, error) {

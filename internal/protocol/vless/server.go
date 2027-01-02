@@ -50,37 +50,51 @@ type Server struct {
 	ln            net.Listener
 	listenIP      string
 	listenPort    int
+	tlsDomain     string // resolved TLS/ACME domain at Start() to detect restart-requiring changes
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 }
 
-func New(deps protocol.Deps) (*Server, error) {
-	// Validate network transport explicitly so panels misconfigured with ws/grpc fail loudly.
-	netMode := strings.ToLower(strings.TrimSpace(deps.PanelConfig.Network))
+func validateVLESSPanelConfig(nc config.NodeConfig, pc *panel.NodeConfigResp) (string, error) {
+	if pc == nil {
+		return "", errors.New("nil panel config")
+	}
+	// Validate network transport explicitly so panels misconfigured with ws/grpc fail loudly
+	// at BOTH startup and hot-update (preventing unbootable offline snapshots, P1-3).
+	netMode := strings.ToLower(strings.TrimSpace(pc.Network))
 	if netMode != "" && netMode != "tcp" && netMode != "raw" {
-		return nil, fmt.Errorf("vless currently supports network=tcp/raw only (VLESS+Vision+REALITY/TLS), panel configured network=%q", deps.PanelConfig.Network)
+		return "", fmt.Errorf("vless currently supports network=tcp/raw only (VLESS+Vision+REALITY/TLS), panel configured network=%q", pc.Network)
+	}
+	useReality := nc.CertMode == "reality" || nc.Reality != nil || int(pc.TLS) == 2
+	useTLS := !useReality && (nc.CertMode == "file" || nc.CertMode == "selfsigned" || nc.CertMode == "http" || nc.CertMode == "dns" || int(pc.TLS) == 1)
+	if useReality {
+		return "reality", nil
+	}
+	if useTLS {
+		return "tls", nil
+	}
+	return "plain", nil
+}
+
+func New(deps protocol.Deps) (*Server, error) {
+	mode, err := validateVLESSPanelConfig(deps.NodeConfig, deps.PanelConfig)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &Server{
 		deps:  deps,
+		mode:  mode,
 		users: make(map[[16]byte]string, 512),
 	}
 
-	useReality := deps.NodeConfig.CertMode == "reality" || deps.NodeConfig.Reality != nil || int(deps.PanelConfig.TLS) == 2
-	useTLS := !useReality && (deps.NodeConfig.CertMode == "file" || deps.NodeConfig.CertMode == "selfsigned" || deps.NodeConfig.CertMode == "http" || deps.NodeConfig.CertMode == "dns" || int(deps.PanelConfig.TLS) == 1)
-
-	if useReality {
+	if mode == "reality" {
 		rc, err := buildRealityConfig(deps.NodeConfig.Reality, deps.PanelConfig, deps.Dialer)
 		if err != nil {
 			return nil, fmt.Errorf("vless reality config: %w", err)
 		}
-		s.mode = "reality"
 		s.realityCfg.Store(rc)
-	} else if useTLS {
-		s.mode = "tls"
-	} else {
-		s.mode = "plain"
 	}
 	return s, nil
 }
@@ -314,17 +328,49 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
-// UpdateConfig validates static listen address stability and hot-reloads REALITY
-// short_id / server_name / dest / private_key without dropping connections (#2).
+func resolveVLESSTLSDomain(nc config.NodeConfig, pc *panel.NodeConfigResp) string {
+	sni := strings.TrimSpace(nc.SNI)
+	if sni == "" && pc != nil && pc.TLSSettings != nil {
+		sni = strings.TrimSpace(string(pc.TLSSettings.ServerName))
+	}
+	if sni == "" && pc != nil {
+		sni = strings.TrimSpace(pc.ServerName)
+	}
+	if sni == "" && pc != nil {
+		sni = strings.TrimSpace(pc.Host)
+	}
+	certDom := strings.TrimSpace(nc.CertDomain)
+	if certDom != "" {
+		return strings.ToLower(certDom)
+	}
+	return strings.ToLower(sni)
+}
+
+// UpdateConfig validates static listen address & transport compatibility and hot-reloads
+// REALITY short_id / server_name / dest / private_key without dropping connections (#2, v1.1.7 P1-3).
 func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	if nodeCfg == nil {
 		return nil
 	}
 	s.mu.RLock()
-	curIP, curPort := s.listenIP, s.listenPort
+	curIP, curPort, curTLSDom := s.listenIP, s.listenPort, s.tlsDomain
 	s.mu.RUnlock()
 	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
 		return err
+	}
+	nextMode, err := validateVLESSPanelConfig(s.deps.NodeConfig, nodeCfg)
+	if err != nil {
+		return err
+	}
+	if nextMode != s.mode {
+		return fmt.Errorf("vless security mode changed %q -> %q (requires restart)", s.mode, nextMode)
+	}
+	if s.mode == "tls" {
+		nextDom := resolveVLESSTLSDomain(s.deps.NodeConfig, nodeCfg)
+		if curTLSDom != "" && nextDom != "" && nextDom != curTLSDom {
+			return fmt.Errorf("vless tls domain changed %q -> %q (requires restart)", curTLSDom, nextDom)
+		}
+		return nil
 	}
 	if s.mode != "reality" {
 		return nil
@@ -371,6 +417,9 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 			return fmt.Errorf("vless tls config: %w", err)
 		}
 		s.tlsCfg = tc
+		s.mu.Lock()
+		s.tlsDomain = resolveVLESSTLSDomain(s.deps.NodeConfig, s.deps.PanelConfig)
+		s.mu.Unlock()
 	}
 
 	rawLn, err := net.Listen("tcp", bindAddr)

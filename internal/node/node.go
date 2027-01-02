@@ -37,10 +37,11 @@ type SharedDeps struct {
 	DNS               *dns.Router
 	GlobalAuditMatch  *audit.DomainMatcher
 	ChainRouter       *outbound.ChainRouter
-	GlobalActiveConns *atomic.Int64 // shared process-wide active connection counter
-	PreAuthSem        chan struct{} // shared process-wide pre-auth/fallback semaphore
-	Sniff             bool
-	Logger            *slog.Logger
+	GlobalActiveConns      *atomic.Int64 // shared process-wide active connection counter
+	PreAuthSem             chan struct{} // shared process-wide pre-auth/fallback semaphore
+	Sniff                  bool
+	InitialNoCacheAttempts int // >0 bounds initial panel retries when no disk snapshot exists so multi-node boot does not stall READY=1 (v1.1.7 P1-1)
+	Logger                 *slog.Logger
 }
 
 // Node orchestrates a single isolated UniProxy node_id with cold-start disk cache,
@@ -66,6 +67,7 @@ type Node struct {
 	pullInterval      time.Duration
 	pushInterval      time.Duration
 	pendingPush       map[int][2]int64
+	pendingLoadedOnce sync.Once
 	stopOnce          sync.Once
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
@@ -172,17 +174,20 @@ func (n *Node) Start(parentCtx context.Context) error {
 	n.mu.Unlock()
 
 	// Recover any unpushed traffic delta persisted before a crash/restart during a panel outage.
-	if savedPending, pErr := n.cache.LoadPendingTraffic(); pErr == nil && len(savedPending) > 0 {
-		n.mu.Lock()
-		for uid, td := range savedPending {
-			prev := n.pendingPush[uid]
-			n.pendingPush[uid] = [2]int64{prev[0] + td[0], prev[1] + td[1]}
+	// Guarded with sync.Once so background Start() retries never double-add WAL bytes (v1.1.7 P1-1).
+	n.pendingLoadedOnce.Do(func() {
+		if savedPending, pErr := n.cache.LoadPendingTraffic(); pErr == nil && len(savedPending) > 0 {
+			n.mu.Lock()
+			for uid, td := range savedPending {
+				prev := n.pendingPush[uid]
+				n.pendingPush[uid] = [2]int64{prev[0] + td[0], prev[1] + td[1]}
+			}
+			n.mu.Unlock()
+			n.logger.Info("recovered pending traffic delta from disk", "users", len(savedPending))
+		} else if pErr != nil {
+			n.logger.Warn("load pending traffic delta failed", "err", pErr)
 		}
-		n.mu.Unlock()
-		n.logger.Info("recovered pending traffic delta from disk", "users", len(savedPending))
-	} else if pErr != nil {
-		n.logger.Warn("load pending traffic delta failed", "err", pErr)
-	}
+	})
 
 	nodeCfg, users, fromCache, cfgConfirmedAt, usersConfirmedAt, err := n.loadInitialState(ctx)
 	if err != nil {
@@ -509,6 +514,10 @@ func looksLikeBareRegex(s string) bool {
 // Caches fetchedCfg across retries so a subsequent FetchUsers retry NEVER deadlocks on HTTP 304,
 // and resets Config ETag when falling back to cache so subsequent syncOnce is never stuck on 304 (M-1).
 func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []panel.User, bool, time.Time, time.Time, error) {
+	// Always clear both ETags at the start of an initial load attempt so background Start() retries
+	// after a prior bind/ACME failure never receive HTTP 304 ErrNotModified (v1.1.7).
+	n.panelClient.ResetETags()
+
 	cachedSnap, cacheErr := n.cache.Load()
 	if cacheErr != nil && !errors.Is(cacheErr, os.ErrNotExist) {
 		n.logger.Warn("local snapshot cache unusable (will require live panel boot)", "err", cacheErr)
@@ -517,7 +526,7 @@ func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []p
 
 	maxFastAttempts := 2
 	if !hasCache {
-		maxFastAttempts = 0 // retry until panel reachable or context cancelled
+		maxFastAttempts = n.shared.InitialNoCacheAttempts // 0 = retry until panel reachable or context cancelled
 	}
 
 	var fetchedCfg *panel.NodeConfigResp
@@ -544,9 +553,13 @@ func (n *Node) loadInitialState(ctx context.Context) (*panel.NodeConfigResp, []p
 			return nil, nil, false, time.Time{}, time.Time{}, ctx.Err()
 		}
 		if hasCache && attempt >= maxFastAttempts {
-			// Clear ETag remembered during a partial FetchConfig success so syncOnce pulls live config!
-			n.panelClient.ResetConfigETag()
+			// Clear ETags remembered during a partial FetchConfig success so syncOnce pulls live state!
+			n.panelClient.ResetETags()
 			return cachedSnap.Config, cachedSnap.Users, true, cachedSnap.ConfigConfirmedAt, cachedSnap.UsersConfirmedAt, nil
+		}
+		if !hasCache && maxFastAttempts > 0 && attempt >= maxFastAttempts {
+			n.panelClient.ResetETags()
+			return nil, nil, false, time.Time{}, time.Time{}, fmt.Errorf("initial panel fetch failed after %d attempt(s) with no local cache: %w", attempt, cErr)
 		}
 		n.logger.Warn("initial panel fetch failed, retrying", "attempt", attempt, "err", cErr)
 		jitter := time.Duration(rand.Int64N(int64(backoff / 4)))

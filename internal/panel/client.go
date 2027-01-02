@@ -369,6 +369,15 @@ func (c *Client) ResetConfigETag() {
 	c.mu.Unlock()
 }
 
+// ResetETags clears BOTH config and users ETags so a fresh startup or background Start() retry
+// after a failed bind/ACME step never deadlocks on HTTP 304 ErrNotModified (v1.1.7).
+func (c *Client) ResetETags() {
+	c.mu.Lock()
+	c.configETag = ""
+	c.usersETag = ""
+	c.mu.Unlock()
+}
+
 type redactedError struct {
 	msg   string
 	cause error

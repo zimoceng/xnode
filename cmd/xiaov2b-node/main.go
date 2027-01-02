@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.6"
+	version   = "1.1.7"
 	gitCommit = "dev"
 	buildTime = "dev"
 )
@@ -51,6 +51,7 @@ func main() {
 	dnsTest := flag.String("dns-test", "", "test which DNS unlock rule matches and resolves a domain")
 	certStatus := flag.Bool("cert-status", false, "inspect stored ACME/TLS certificate status for configured nodes")
 	genReality := flag.Bool("gen-reality", false, "generate a VLESS REALITY X25519 keypair and ShortID and exit")
+	strictStartup := flag.Bool("strict-startup", false, "exit non-zero if any configured node fails initial startup instead of serving healthy nodes in degraded mode")
 	flag.Parse()
 
 	if *showVer {
@@ -144,8 +145,12 @@ func main() {
 					fmt.Printf("- %s [%s#%d]: cert_mode=%s domain=%s status=ERROR(%s) path=%s\n",
 						n.Name, n.NodeType, n.NodeID, n.CertMode, primary, info.ParseErr, info.CertPath)
 				} else {
-					fmt.Printf("- %s [%s#%d]: cert_mode=%s domain=%s issuer=%q expires=%s (%d days left) path=%s\n",
-						n.Name, n.NodeType, n.NodeID, n.CertMode, primary, info.Issuer, info.NotAfter.Format(time.RFC3339), info.DaysLeft, info.CertPath)
+					src := info.Source
+					if src == "" {
+						src = "legacy"
+					}
+					fmt.Printf("- %s [%s#%d]: cert_mode=%s domain=%s source=%s issuer=%q expires=%s (%d days left) path=%s\n",
+						n.Name, n.NodeType, n.NodeID, n.CertMode, primary, src, info.Issuer, info.NotAfter.Format(time.RFC3339), info.DaysLeft, info.CertPath)
 				}
 			case "file":
 				fmt.Printf("- %s [%s#%d]: cert_mode=file cert=%s key=%s\n", n.Name, n.NodeType, n.NodeID, n.CertFile, n.KeyFile)
@@ -245,22 +250,24 @@ func main() {
 		preAuthCap = 2048
 	}
 	shared := node.SharedDeps{
-		Runtime:           cfg.Runtime,
-		CacheDir:          cfg.CacheDir,
-		CacheMaxAge:       config.ParseDurationDefault(cfg.CacheMaxAge, 24*time.Hour),
-		CertDir:           cfg.CertDir,
-		DNS:               dnsRouter,
-		GlobalAuditMatch:  auditMatcher,
-		ChainRouter:       chainRouter,
-		GlobalActiveConns: &atomic.Int64{},
-		PreAuthSem:        make(chan struct{}, preAuthCap),
-		Sniff:             sniffEnabled,
-		Logger:            logger,
+		Runtime:                cfg.Runtime,
+		CacheDir:               cfg.CacheDir,
+		CacheMaxAge:            config.ParseDurationDefault(cfg.CacheMaxAge, 24*time.Hour),
+		CertDir:                cfg.CertDir,
+		DNS:                    dnsRouter,
+		GlobalAuditMatch:       auditMatcher,
+		ChainRouter:            chainRouter,
+		GlobalActiveConns:      &atomic.Int64{},
+		PreAuthSem:             make(chan struct{}, preAuthCap),
+		Sniff:                  sniffEnabled,
+		InitialNoCacheAttempts: 3,
+		Logger:                 logger,
 	}
 
 	// Construct all nodes first, then start them concurrently so one slow/unreachable panel
-	// never blocks healthy nodes on the same VPS from coming online!
-	nodes := make([]*node.Node, 0, len(cfg.Nodes))
+	// or single-node bind conflict never blocks healthy nodes on the same VPS from serving!
+	nodes := make([]managedNode, 0, len(cfg.Nodes))
+	names := make([]string, 0, len(cfg.Nodes))
 	for _, nc := range cfg.Nodes {
 		if strings.HasPrefix(strings.ToLower(nc.PanelURL), "http://") {
 			logger.Warn("plaintext http:// panel_url configured; use https:// in production", "node", nc.Name)
@@ -271,96 +278,347 @@ func main() {
 			os.Exit(1)
 		}
 		nodes = append(nodes, nd)
+		names = append(names, nc.Name)
 	}
 
-	var startedCount atomic.Int32
-	var fatalCount atomic.Int32
-	var startMu sync.Mutex
-	var startedNodes []string
-	var failedNodes []string
-	var startWG sync.WaitGroup
-	for i, nd := range nodes {
-		nc := cfg.Nodes[i]
-		startWG.Add(1)
-		go func(n *node.Node, name string) {
-			defer startWG.Done()
-			if sErr := n.Start(ctx); sErr != nil {
-				if ctx.Err() == nil {
-					logger.Error("start node failed", "node", name, "err", sErr)
-					fatalCount.Add(1)
-					startMu.Lock()
-					failedNodes = append(failedNodes, name)
-					startMu.Unlock()
-				}
+	exitCode := runSupervisor(ctx, stop, nodes, names, supervisorOptions{
+		StrictStartup:  *strictStartup,
+		ExtendInterval: 15 * time.Second,
+		ExtendStep:     60 * time.Second,
+		MaxStartWait:   4 * time.Minute,
+		RetryBase:      5 * time.Second,
+		RetryMax:       60 * time.Second,
+	}, sdNotify, logger)
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+type managedNode interface {
+	Start(context.Context) error
+	Stop()
+	ListenSummary() string
+}
+
+type supervisorOptions struct {
+	StrictStartup  bool
+	ExtendInterval time.Duration
+	ExtendStep     time.Duration
+	MaxStartWait   time.Duration
+	RetryBase      time.Duration
+	RetryMax       time.Duration
+}
+
+type nodeRunState int
+
+const (
+	nodeStateInit nodeRunState = iota
+	nodeStateRunning
+	nodeStateFailed
+)
+
+// runSupervisor coordinates multi-node startup with systemd EXTEND_TIMEOUT_USEC progress
+// heartbeats (P1-2), everyday degraded fault isolation + background retry when >=1 node is
+// healthy (P1-1), and strict fail-all exit when 0 nodes start or StrictStartup is enabled.
+func runSupervisor(
+	ctx context.Context,
+	stop context.CancelFunc,
+	nodes []managedNode,
+	names []string,
+	opts supervisorOptions,
+	notify func(string) error,
+	logger *slog.Logger,
+) int {
+	if notify == nil {
+		notify = func(string) error { return nil }
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if opts.ExtendInterval <= 0 {
+		opts.ExtendInterval = 15 * time.Second
+	}
+	if opts.ExtendStep <= 0 {
+		opts.ExtendStep = 60 * time.Second
+	}
+	if opts.MaxStartWait <= 0 {
+		opts.MaxStartWait = 4 * time.Minute
+	}
+	if opts.RetryBase <= 0 {
+		opts.RetryBase = 5 * time.Second
+	}
+	if opts.RetryMax < opts.RetryBase {
+		opts.RetryMax = opts.RetryBase
+	}
+
+	total := len(nodes)
+	if total == 0 {
+		return 1
+	}
+
+	var mu sync.Mutex
+	var notifyMu sync.Mutex
+	states := make([]nodeRunState, total)
+	listenInfo := make([]string, total)
+	readyPublished := false
+
+	snapshotListsLocked := func() (okList, badList, initList []string) {
+		for i := range nodes {
+			switch states[i] {
+			case nodeStateRunning:
+				okList = append(okList, fmt.Sprintf("%s(%s)", names[i], listenInfo[i]))
+			case nodeStateFailed:
+				badList = append(badList, names[i])
+			default:
+				initList = append(initList, names[i])
+			}
+		}
+		return okList, badList, initList
+	}
+
+	buildStatusLine := func(okList, badList, initList []string) string {
+		if len(badList) == 0 && len(initList) == 0 {
+			return fmt.Sprintf("ready (%d/%d nodes listening)", len(okList), total)
+		}
+		var parts []string
+		if len(badList) > 0 {
+			parts = append(parts, "retrying: "+strings.Join(badList, ", "))
+		}
+		if len(initList) > 0 {
+			parts = append(parts, "initializing: "+strings.Join(initList, ", "))
+		}
+		return fmt.Sprintf("degraded (%d/%d nodes listening; %s)", len(okList), total, strings.Join(parts, "; "))
+	}
+
+	// All sd_notify datagrams are serialized under notifyMu (lock order: notifyMu -> mu) so
+	// concurrent background recoveries can never send an out-of-order STATUS= that overwrites
+	// or races ahead of READY=1 (v1.1.7).
+	sendNotify := func(msg string) error {
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
+		return notify(msg)
+	}
+
+	publishStatusIfReady := func() {
+		notifyMu.Lock()
+		defer notifyMu.Unlock()
+		mu.Lock()
+		if !readyPublished || ctx.Err() != nil {
+			mu.Unlock()
+			return
+		}
+		okList, badList, initList := snapshotListsLocked()
+		mu.Unlock()
+		status := buildStatusLine(okList, badList, initList)
+		if err := notify("STATUS=" + status); err != nil {
+			logger.Warn("systemd sd_notify STATUS update failed", "err", err)
+		}
+	}
+
+	allowRetry := make(chan struct{})
+	var initialWG sync.WaitGroup
+	var allWG sync.WaitGroup
+
+	for i := range nodes {
+		initialWG.Add(1)
+		allWG.Add(1)
+		go func(idx int) {
+			defer allWG.Done()
+			var initialOnce sync.Once
+			markInitialDone := func() { initialOnce.Do(initialWG.Done) }
+			defer markInitialDone()
+
+			err := nodes[idx].Start(ctx)
+			if err == nil {
+				mu.Lock()
+				states[idx] = nodeStateRunning
+				listenInfo[idx] = nodes[idx].ListenSummary()
+				mu.Unlock()
+				markInitialDone()
+				publishStatusIfReady()
 				return
 			}
-			startedCount.Add(1)
-			startMu.Lock()
-			startedNodes = append(startedNodes, fmt.Sprintf("%s(%s)", name, n.ListenSummary()))
-			startMu.Unlock()
-		}(nd, nc.Name)
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Error("start node failed", "node", names[idx], "err", err)
+			mu.Lock()
+			states[idx] = nodeStateFailed
+			mu.Unlock()
+			markInitialDone()
+			publishStatusIfReady()
+
+			// Wait for supervisor decision: either enter degraded background retry or shut down.
+			select {
+			case <-allowRetry:
+			case <-ctx.Done():
+				return
+			}
+
+			backoff := opts.RetryBase
+			for attempt := 1; ; attempt++ {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if rErr := nodes[idx].Start(ctx); rErr == nil {
+					mu.Lock()
+					states[idx] = nodeStateRunning
+					listenInfo[idx] = nodes[idx].ListenSummary()
+					mu.Unlock()
+					logger.Info("failed node recovered in background",
+						"node", names[idx],
+						"listen", nodes[idx].ListenSummary(),
+						"attempt", attempt,
+					)
+					publishStatusIfReady()
+					return
+				} else if ctx.Err() == nil {
+					logger.Warn("background node retry failed",
+						"node", names[idx],
+						"attempt", attempt,
+						"next_backoff", min(backoff*2, opts.RetryMax).String(),
+						"err", rErr,
+					)
+				}
+				if backoff < opts.RetryMax {
+					backoff *= 2
+					if backoff > opts.RetryMax {
+						backoff = opts.RetryMax
+					}
+				}
+			}
+		}(i)
 	}
 
-	// Wait for ALL configured nodes to bind their listeners before reporting systemd READY=1 (#6).
-	// If ANY node fails fatally during startup, refuse READY=1, log exact started vs failed lists,
-	// cleanly shut down started nodes, and exit 1 so systemd/install.sh rolls back immediately!
-	allDone := make(chan struct{})
+	allInitialDone := make(chan struct{})
 	go func() {
-		startWG.Wait()
-		close(allDone)
+		initialWG.Wait()
+		close(allInitialDone)
 	}()
 
-	exitCode := 0
-	select {
-	case <-allDone:
-		startMu.Lock()
-		okList := append([]string(nil), startedNodes...)
-		badList := append([]string(nil), failedNodes...)
-		startMu.Unlock()
+	extendTicker := time.NewTicker(opts.ExtendInterval)
+	hardCapTimer := time.NewTimer(opts.MaxStartWait)
+	startupCompleted := false
+	timedOut := false
 
-		if fatalCount.Load() > 0 && ctx.Err() == nil {
-			logger.Error("startup failed: not all configured nodes became ready",
-				"started", len(okList),
-				"failed", len(badList),
-				"started_nodes", okList,
-				"failed_nodes", badList,
-			)
-			_ = sdNotify(fmt.Sprintf("ERRNO=1\nSTATUS=startup failed (%d failed: %s)", len(badList), strings.Join(badList, ", ")))
-			exitCode = 1
-			stop()
-		} else {
+	for !startupCompleted && !timedOut {
+		select {
+		case <-allInitialDone:
+			startupCompleted = true
+		case <-extendTicker.C:
+			notifyMu.Lock()
+			mu.Lock()
+			okList, badList, initList := snapshotListsLocked()
+			mu.Unlock()
+			msg := fmt.Sprintf("EXTEND_TIMEOUT_USEC=%d\nSTATUS=starting (%d/%d ready, %d initializing, %d failed)",
+				opts.ExtendStep.Microseconds(), len(okList), total, len(initList), len(badList))
+			if nErr := notify(msg); nErr != nil {
+				logger.Warn("systemd sd_notify EXTEND_TIMEOUT_USEC failed", "err", nErr)
+			}
+			notifyMu.Unlock()
+		case <-hardCapTimer.C:
+			timedOut = true
+		case <-ctx.Done():
+			startupCompleted = true
+		}
+	}
+	extendTicker.Stop()
+	hardCapTimer.Stop()
+
+	exitCode := 0
+	if ctx.Err() == nil {
+		// Hold notifyMu across snapshot + READY=1 emission + readyPublished=true so no late
+		// background node recovery can publish STATUS= before READY=1 or be overwritten by it!
+		notifyMu.Lock()
+		mu.Lock()
+		okList, badList, initList := snapshotListsLocked()
+		allHealthy := len(okList) == total && len(badList) == 0 && len(initList) == 0
+		partialHealthy := len(okList) > 0 && !allHealthy
+		mu.Unlock()
+
+		switch {
+		case allHealthy:
+			status := buildStatusLine(okList, nil, nil)
 			logger.Info("xiaov2b-node ready",
 				"version", version,
 				"commit", gitCommit,
 				"started", len(okList),
-				"total", len(nodes),
+				"total", total,
 				"nodes", okList,
 			)
-			if nErr := sdNotify(fmt.Sprintf("READY=1\nSTATUS=ready (%d/%d nodes listening)", len(okList), len(nodes))); nErr != nil {
+			if nErr := notify("READY=1\nSTATUS=" + status); nErr != nil {
 				logger.Warn("systemd sd_notify READY=1 failed", "err", nErr)
 			}
+			mu.Lock()
+			readyPublished = true
+			mu.Unlock()
+			notifyMu.Unlock()
 			<-ctx.Done()
+
+		case partialHealthy && !opts.StrictStartup:
+			status := buildStatusLine(okList, badList, initList)
+			logger.Warn("xiaov2b-node started in degraded mode: healthy nodes serving while remaining nodes retry in background",
+				"version", version,
+				"commit", gitCommit,
+				"started", len(okList),
+				"failed", len(badList),
+				"initializing", len(initList),
+				"total", total,
+				"started_nodes", okList,
+				"failed_nodes", badList,
+				"initializing_nodes", initList,
+			)
+			if nErr := notify("READY=1\nSTATUS=" + status); nErr != nil {
+				logger.Warn("systemd sd_notify READY=1 (degraded) failed", "err", nErr)
+			}
+			mu.Lock()
+			readyPublished = true
+			mu.Unlock()
+			notifyMu.Unlock()
+			close(allowRetry)
+			<-ctx.Done()
+
+		default:
+			reason := "startup failed"
+			if timedOut && len(okList) == 0 {
+				reason = "startup timed out"
+			}
+			logger.Error(reason+": no usable full-ready state achieved",
+				"started", len(okList),
+				"failed", len(badList),
+				"initializing", len(initList),
+				"started_nodes", okList,
+				"failed_nodes", badList,
+				"initializing_nodes", initList,
+				"strict_startup", opts.StrictStartup,
+			)
+			_ = notify(fmt.Sprintf("ERRNO=1\nSTATUS=%s (%d/%d ready)", reason, len(okList), total))
+			notifyMu.Unlock()
+			exitCode = 1
+			stop()
 		}
-	case <-ctx.Done():
 	}
 
-	_ = sdNotify("STOPPING=1\nSTATUS=flushing traffic and shutting down")
+	_ = sendNotify("STOPPING=1\nSTATUS=flushing traffic and shutting down")
 	logger.Info("shutdown signal received, flushing traffic and closing nodes...")
-	startWG.Wait()
+	stop()
+	allWG.Wait()
 
 	var wg sync.WaitGroup
 	for _, nd := range nodes {
 		wg.Add(1)
-		go func(n *node.Node) {
+		go func(n managedNode) {
 			defer wg.Done()
 			n.Stop()
 		}(nd)
 	}
 	wg.Wait()
 	logger.Info("shutdown complete")
-	if exitCode != 0 {
-		os.Exit(exitCode)
-	}
+	return exitCode
 }
 
 func hasActivePlaceholderToken(cfg *config.Config) bool {
