@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -595,5 +597,112 @@ func Test09_ACMEAtomicBundleSurvivesTornKeyCertPair(t *testing.T) {
 	}
 	if err := mgrPrevFallback.EnsureCert(ctx); err != nil {
 		t.Fatalf("#9 REGRESSION: offline restart failed to recover from previous generation bundle: %v", err)
+	}
+}
+
+func TestInspectStoredCertForDomains_ReportsUnusableWhenMismatchOrExpired(t *testing.T) {
+	dir := t.TempDir()
+	const domain = "edge.example.com"
+	m, err := NewACMEManager(ACMEOptions{Mode: "http", Domains: []string{domain}, CertDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(m.bundlePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a valid self-signed cert for the WRONG domain only -> must report Exists=true & non-empty ParseErr.
+	wrongCert, err := GenerateSelfSigned("wrong.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKeyDER, err := x509.MarshalPKCS8PrivateKey(wrongCert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: wrongCert.Certificate[0]}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: wrongKeyDER})...,
+	)
+	if err := os.WriteFile(m.bundlePath, wrongPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	info := InspectStoredCertForDomains(dir, []string{domain})
+	if !info.Exists {
+		t.Fatalf("expected Exists=true when mismatched bundle is on disk")
+	}
+	if info.ParseErr == "" {
+		t.Fatalf("expected non-empty ParseErr for domain-mismatched bundle, got usable info=%+v", info)
+	}
+	if info.Source != "bundle" {
+		t.Fatalf("expected Source=bundle on diagnostic fallback, got %q", info.Source)
+	}
+
+	// Multi-domain check: cert covers primary only, missing secondary SAN -> must report UNUSABLE mentioning secondary.
+	primaryOnlyCert, err := GenerateSelfSigned(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryKeyDER, err := x509.MarshalPKCS8PrivateKey(primaryOnlyCert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: primaryOnlyCert.Certificate[0]}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: primaryKeyDER})...,
+	)
+	if err := os.WriteFile(m.bundlePath, primaryPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	multiInfo := InspectStoredCertForDomains(dir, []string{domain, "alt.example.com"})
+	if !multiInfo.Exists || !strings.Contains(multiInfo.ParseErr, "alt.example.com") {
+		t.Fatalf("expected multi-domain partial mismatch to report alt.example.com error, got %+v", multiInfo)
+	}
+
+	// Expired cert check: expired bundle -> Exists=true & ParseErr mentions expired (both with domain and nil domains).
+	expKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(999),
+		Subject:      pkix.Name{CommonName: domain},
+		DNSNames:     []string{domain},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     time.Now().Add(-2 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	expDER, err := x509.CreateCertificate(rand.Reader, expTmpl, expTmpl, &expKey.PublicKey, expKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expKeyDER, err := x509.MarshalPKCS8PrivateKey(expKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: expKeyDER})...,
+	)
+	if err := os.WriteFile(m.bundlePath, expPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expInfo := InspectStoredCertForDomains(dir, []string{domain})
+	if !expInfo.Exists || !strings.Contains(expInfo.ParseErr, "expired") {
+		t.Fatalf("expected expired bundle to report expired ParseErr, got %+v", expInfo)
+	}
+	// Also test nil domains against default/ expired bundle
+	_, _, defBundlePath, _ := certStoragePaths(dir, "")
+	if err := os.MkdirAll(filepath.Dir(defBundlePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defBundlePath, expPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nilDomExp := InspectStoredCertForDomains(dir, nil)
+	if !nilDomExp.Exists || !strings.Contains(nilDomExp.ParseErr, "expired") {
+		t.Fatalf("expected nil-domain expired bundle to report expired ParseErr, got %+v", nilDomExp)
 	}
 }

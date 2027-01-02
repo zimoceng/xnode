@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version   = "1.1.7"
+	version   = "1.1.8"
 	gitCommit = "dev"
 	buildTime = "dev"
 )
@@ -137,13 +137,17 @@ func main() {
 						n.Name, n.NodeType, n.NodeID, n.CertMode)
 					continue
 				}
-				info := tlsutil.InspectStoredCert(cfg.CertDir, primary)
+				info := tlsutil.InspectStoredCertForDomains(cfg.CertDir, domains)
 				if !info.Exists {
 					fmt.Printf("- %s [%s#%d]: cert_mode=%s domain=%s status=NOT_ISSUED_YET path=%s\n",
 						n.Name, n.NodeType, n.NodeID, n.CertMode, primary, info.CertPath)
 				} else if info.ParseErr != "" {
-					fmt.Printf("- %s [%s#%d]: cert_mode=%s domain=%s status=ERROR(%s) path=%s\n",
-						n.Name, n.NodeType, n.NodeID, n.CertMode, primary, info.ParseErr, info.CertPath)
+					srcPart := ""
+					if info.Source != "" {
+						srcPart = fmt.Sprintf(" source=%s", info.Source)
+					}
+					fmt.Printf("- %s [%s#%d]: cert_mode=%s domain=%s%s status=UNUSABLE(%s) path=%s\n",
+						n.Name, n.NodeType, n.NodeID, n.CertMode, primary, srcPart, info.ParseErr, info.CertPath)
 				} else {
 					src := info.Source
 					if src == "" {

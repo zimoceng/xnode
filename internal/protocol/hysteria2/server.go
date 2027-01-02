@@ -18,6 +18,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/obfs"
 
 	"xiaov2b-node/internal/audit"
+	"xiaov2b-node/internal/config"
 	"xiaov2b-node/internal/limiter"
 	"xiaov2b-node/internal/outbound"
 	"xiaov2b-node/internal/panel"
@@ -40,6 +41,7 @@ type Server struct {
 	rawConn       net.PacketConn
 	listenIP      string
 	listenPort    int
+	tlsDomains    []string
 	obfsMode      string
 	obfsPass      string
 	listenSummary string
@@ -59,18 +61,23 @@ func New(deps protocol.Deps) *Server {
 	}
 }
 
+func resolveHysteria2SNI(nc config.NodeConfig, pc *panel.NodeConfigResp) string {
+	sni := strings.TrimSpace(nc.SNI)
+	if sni == "" && pc != nil {
+		sni = strings.TrimSpace(pc.ServerName)
+	}
+	if sni == "" && pc != nil {
+		sni = strings.TrimSpace(pc.Host)
+	}
+	return sni
+}
+
 func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 	listenIP, port, err := protocol.ResolveListenAddr(s.deps.NodeConfig, s.deps.PanelConfig)
 	if err != nil {
 		return err
 	}
-	sni := s.deps.NodeConfig.SNI
-	if sni == "" {
-		sni = s.deps.PanelConfig.ServerName
-	}
-	if sni == "" {
-		sni = s.deps.PanelConfig.Host
-	}
+	sni := resolveHysteria2SNI(s.deps.NodeConfig, s.deps.PanelConfig)
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	tlsCfg, err := protocol.BuildTLSConfig(ctx, s.deps, sni, []string{"h3"})
@@ -153,6 +160,7 @@ func (s *Server) Start(parentCtx context.Context, _ []panel.User) error {
 	s.ctx = ctx
 	s.cancel = cancel
 	s.rawConn = pktConn
+	s.tlsDomains = protocol.EffectiveTLSDomains(s.deps.NodeConfig, sni)
 	s.mu.Unlock()
 
 	srv, err := hyserver.NewServer(&hyserver.Config{
@@ -270,8 +278,12 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	s.mu.RLock()
 	curIP, curPort := s.listenIP, s.listenPort
 	curObfs, curPass := s.obfsMode, s.obfsPass
+	curDomains := append([]string(nil), s.tlsDomains...)
 	s.mu.RUnlock()
 	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
+		return err
+	}
+	if err := protocol.CheckStaticTLSUnchanged(s.deps.NodeConfig, curDomains, resolveHysteria2SNI(s.deps.NodeConfig, nodeCfg)); err != nil {
 		return err
 	}
 	nextObfs := strings.ToLower(strings.TrimSpace(nodeCfg.Obfs))

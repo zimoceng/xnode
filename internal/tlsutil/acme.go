@@ -378,15 +378,67 @@ func selectStoredCertReadOnly(certPath, keyPath, bundlePath, prevBundlePath stri
 	return expiredFallback, anyFileExists, firstErr
 }
 
-// InspectStoredCert reads a stored certificate for status display without triggering issuance,
-// using the exact same priority order (bundle -> legacy -> prev_bundle) as runtime loading (P2-3).
-func InspectStoredCert(certDir, primaryDomain string) CertInfo {
-	cp, kp, bp, pbp := certStoragePaths(certDir, primaryDomain)
+func diagnoseUnusableCert(leaf *x509.Certificate, verifyDomains []string) string {
+	now := time.Now()
+	if now.Before(leaf.NotBefore) {
+		return fmt.Sprintf("certificate not yet valid (notBefore=%s)", leaf.NotBefore.Format(time.RFC3339))
+	}
+	if now.After(leaf.NotAfter) {
+		return fmt.Sprintf("certificate expired (notAfter=%s)", leaf.NotAfter.Format(time.RFC3339))
+	}
+	for _, dom := range verifyDomains {
+		probeHost := dom
+		if strings.HasPrefix(dom, "*.") {
+			probeHost = "_." + strings.TrimPrefix(dom, "*.")
+		}
+		if err := leaf.VerifyHostname(probeHost); err != nil {
+			return fmt.Sprintf("certificate does not cover configured domain %q: %v", dom, err)
+		}
+	}
+	return "stored certificate unusable"
+}
+
+// InspectStoredCertForDomains inspects stored ACME certificates using the EXACT runtime selection
+// criteria (bundle -> legacy -> prev_bundle, requiring unexpired validity and SAN match for all
+// configured domains). If only an expired or domain-mismatched file exists on disk, it surfaces
+// Exists=true with an explicit ParseErr explaining why runtime will skip it (v1.1.8 P2-2).
+func InspectStoredCertForDomains(certDir string, domains []string) CertInfo {
+	var clean []string
+	for _, d := range domains {
+		d = strings.ToLower(strings.TrimRight(strings.TrimSpace(d), "."))
+		if d != "" {
+			clean = append(clean, d)
+		}
+	}
+	primary := ""
+	if len(clean) > 0 {
+		primary = clean[0]
+	}
+	cp, kp, bp, pbp := certStoragePaths(certDir, primary)
 	info := CertInfo{
-		Domain:   primaryDomain,
+		Domain:   primary,
 		CertPath: cp,
 		KeyPath:  kp,
 	}
+
+	// 1. Prefer the exact certificate candidate runtime loadValidDiskCert() would activate.
+	if len(clean) > 0 {
+		if cand, _, _ := selectStoredCertReadOnly(cp, kp, bp, pbp, clean); cand != nil {
+			info.Exists = true
+			info.Source = cand.source
+			info.CertPath = cand.path
+			if cand.source != "legacy" {
+				info.KeyPath = cand.path
+			}
+			info.Subject = cand.leaf.Subject.CommonName
+			info.Issuer = cand.leaf.Issuer.CommonName
+			info.NotAfter = cand.leaf.NotAfter
+			info.DaysLeft = int(time.Until(cand.leaf.NotAfter).Hours() / 24)
+			return info
+		}
+	}
+
+	// 2. No runtime-usable cert matched all domains; inspect on-disk files to report exact reason.
 	cand, anyExists, firstErr := selectStoredCertReadOnly(cp, kp, bp, pbp, nil)
 	if cand != nil {
 		info.Exists = true
@@ -399,6 +451,10 @@ func InspectStoredCert(certDir, primaryDomain string) CertInfo {
 		info.Issuer = cand.leaf.Issuer.CommonName
 		info.NotAfter = cand.leaf.NotAfter
 		info.DaysLeft = int(time.Until(cand.leaf.NotAfter).Hours() / 24)
+		now := time.Now()
+		if len(clean) > 0 || now.Before(cand.leaf.NotBefore) || now.After(cand.leaf.NotAfter) {
+			info.ParseErr = diagnoseUnusableCert(cand.leaf, clean)
+		}
 		return info
 	}
 	if !anyExists {
@@ -411,6 +467,16 @@ func InspectStoredCert(certDir, primaryDomain string) CertInfo {
 	}
 	info.ParseErr = "invalid PEM"
 	return info
+}
+
+// InspectStoredCert reads a stored certificate for status display without triggering issuance,
+// validating against primaryDomain using the exact same priority order as runtime loading (P2-3, v1.1.8 P2-2).
+func InspectStoredCert(certDir, primaryDomain string) CertInfo {
+	doms := ParseDomains(primaryDomain)
+	if len(doms) == 0 && strings.TrimSpace(primaryDomain) != "" {
+		doms = []string{strings.TrimSpace(primaryDomain)}
+	}
+	return InspectStoredCertForDomains(certDir, doms)
 }
 
 // NewACMEManager validates ACME options and prepares confined storage paths.

@@ -131,9 +131,10 @@ BIN_CREATED_NEW="false"
 CLI_CREATED_NEW="false"
 CONF_CREATED_NEW="false"
 UNIT_CREATED_NEW="false"
-WAS_ENABLED_BEFORE="false"
+PRE_ENABLE_STATE=""
 WAS_ACTIVE_BEFORE="false"
 LAST_READY_STATUS=""
+EXPECTED_NODE_COUNT=""
 
 service_is_ready() {
   if ! systemctl is-active --quiet "$SERVICE_NAME"; then
@@ -147,19 +148,39 @@ service_is_ready() {
   return 0
 }
 
-# 升级验收要求全部配置节点均就绪（日常重启允许降级运行，但升级若处于 degraded/starting 必须自动回滚，v1.1.7 P1-1）
+# 升级验收要求严格读取 SubState=running 与明确全就绪 StatusText ("ready (N/N nodes listening)")，
+# 状态为空、读取命令失败、unknown、degraded 或节点数不符均视为未就绪并触发自动回滚（v1.1.8 P1-2）
 service_is_fully_ready() {
   LAST_READY_STATUS=""
-  if ! service_is_ready; then
+  if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    LAST_READY_STATUS="inactive"
     return 1
   fi
-  local st=""
-  st="$(systemctl show -p StatusText --value "$SERVICE_NAME" 2>/dev/null || true)"
+  local sub="" sub_rc=0
+  sub="$(systemctl show -p SubState --value "$SERVICE_NAME" 2>/dev/null)" || sub_rc=$?
+  if [[ "$sub_rc" -ne 0 || "$sub" != "running" ]]; then
+    LAST_READY_STATUS="substate=${sub:-read-error}"
+    return 1
+  fi
+  local st="" st_rc=0
+  st="$(systemctl show -p StatusText --value "$SERVICE_NAME" 2>/dev/null)" || st_rc=$?
+  if [[ "$st_rc" -ne 0 ]]; then
+    LAST_READY_STATUS="read-error"
+    return 1
+  fi
   LAST_READY_STATUS="$st"
-  if [[ "$st" == degraded* || "$st" == starting* ]]; then
-    return 1
+  if [[ "$st" =~ ^ready\ \(([1-9][0-9]*)/([1-9][0-9]*)\ nodes\ listening\)$ ]]; then
+    local started_n="${BASH_REMATCH[1]}"
+    local total_n="${BASH_REMATCH[2]}"
+    if [[ "$started_n" != "$total_n" ]]; then
+      return 1
+    fi
+    if [[ -n "${EXPECTED_NODE_COUNT:-}" && "${EXPECTED_NODE_COUNT}" =~ ^[1-9][0-9]*$ && "$total_n" != "${EXPECTED_NODE_COUNT}" ]]; then
+      return 1
+    fi
+    return 0
   fi
-  return 0
+  return 1
 }
 
 rollback_all_files_and_service() {
@@ -181,6 +202,10 @@ rollback_all_files_and_service() {
     rm -f "$CLI_PATH"
   fi
   if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
+    # 若原 unit 为 static（无 [Install] 段），先在覆盖新版 unit 前撤销本次新增的持久 .wants 软链
+    if [[ "$PRE_ENABLE_STATE" == "static" ]]; then
+      systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    fi
     mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
     systemctl daemon-reload || true
   elif [[ "$UNIT_CREATED_NEW" == "true" ]]; then
@@ -195,17 +220,30 @@ rollback_all_files_and_service() {
   elif [[ "$CONF_CREATED_NEW" == "true" ]]; then
     rm -f "$CONF_FILE"
   fi
-  # 精确还原升级前的 enabled 与 active 两项独立状态，绝不将原本已停用的服务意外拉起（v1.1.7 P2-2）
+  # 精确还原升级前的 enabled / enabled-runtime / disabled 与 active 独立状态（v1.1.8 P2-3）
   if [[ "$HAS_PREV_UNIT" == "true" ]]; then
-    if [[ "$WAS_ENABLED_BEFORE" == "true" ]]; then
-      if ! systemctl enable "$SERVICE_NAME" >/dev/null 2>&1; then
-        echo "[ERROR] 回滚警告：恢复开机自启 (systemctl enable ${SERVICE_NAME}) 失败，请人工检查！" >&2
-      fi
-    else
-      if ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
-        echo "[ERROR] 回滚警告：恢复禁用开机自启 (systemctl disable ${SERVICE_NAME}) 失败，请人工检查！" >&2
-      fi
-    fi
+    case "$PRE_ENABLE_STATE" in
+      enabled)
+        if ! systemctl enable "$SERVICE_NAME" >/dev/null 2>&1; then
+          echo "[ERROR] 回滚警告：恢复开机自启 (systemctl enable ${SERVICE_NAME}) 失败，请人工检查！" >&2
+        fi
+        ;;
+      enabled-runtime)
+        if ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
+          echo "[ERROR] 回滚警告：撤销升级新增持久启用 (systemctl disable ${SERVICE_NAME}) 失败，请人工检查！" >&2
+        fi
+        if ! systemctl enable --runtime "$SERVICE_NAME" >/dev/null 2>&1; then
+          echo "[ERROR] 回滚警告：恢复临时启用 (systemctl enable --runtime ${SERVICE_NAME}) 失败，请人工检查！" >&2
+        fi
+        ;;
+      static)
+        ;;
+      *)
+        if ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
+          echo "[ERROR] 回滚警告：恢复禁用开机自启 (systemctl disable ${SERVICE_NAME}) 失败，请人工检查！" >&2
+        fi
+        ;;
+    esac
   fi
   echo "[WARN] 文件恢复完成：已还原升级前的二进制/CLI/Unit/配置文件。" >&2
 
@@ -550,11 +588,8 @@ if [[ "$TEST_SANDBOX" != "true" ]]; then
   chmod 0750 "/var/lib/xiaov2b-node" "${CACHE_DIR}" "${CERT_DIR}"
 fi
 
-# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元）并分别记录 enabled / active 状态
-pre_en_state="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
-if [[ "$pre_en_state" == "enabled" || "$pre_en_state" == "enabled-runtime" ]]; then
-  WAS_ENABLED_BEFORE="true"
-fi
+# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元）并分别记录 enabled / enabled-runtime / active 状态
+PRE_ENABLE_STATE="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
 if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
   WAS_ACTIVE_BEFORE="true"
 fi
@@ -759,8 +794,14 @@ if [[ "$post_ph_rc" -eq 2 ]]; then
 elif [[ "$post_ph_rc" -ne 0 ]]; then
   exit 1
 else
-  if ! "$BIN_PATH" -check -c "$CONF_FILE"; then
+  check_out=""
+  if ! check_out="$("$BIN_PATH" -check -c "$CONF_FILE")"; then
     exit 1
+  fi
+  printf '%s\n' "$check_out"
+  EXPECTED_NODE_COUNT=""
+  if [[ "$check_out" =~ config\ OK\ \(([1-9][0-9]*)\ node\(s\)\ configured: ]]; then
+    EXPECTED_NODE_COUNT="${BASH_REMATCH[1]}"
   fi
   restart_ok="false"
   if systemctl restart "$SERVICE_NAME"; then
@@ -780,9 +821,7 @@ else
   fi
 
   if [[ "$restart_ok" != "true" ]]; then
-    if [[ "$LAST_READY_STATUS" == degraded* || "$LAST_READY_STATUS" == starting* ]]; then
-      echo "[ERROR] 升级验收未通过：服务处于降级/未全就绪状态 (${LAST_READY_STATUS})，触发自动回滚！" >&2
-    fi
+    echo "[ERROR] 升级验收未通过：未能确认全部节点就绪状态 (StatusText=${LAST_READY_STATUS:-<empty>}, expected=${EXPECTED_NODE_COUNT:-any})，触发自动回滚！" >&2
     exit 1
   fi
   UPGRADE_COMMITTED="true"

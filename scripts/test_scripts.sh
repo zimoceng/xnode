@@ -248,7 +248,7 @@ esac
 EOF
   chmod 0755 "${mockbin}/curl"
 
-  # Mock systemctl tracking stateful enabled/active flags, StatusText & configurable failures
+  # Mock systemctl tracking stateful permanent/runtime enabled & active flags, StatusText & configurable failures
   cat > "${mockbin}/systemctl" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -256,9 +256,39 @@ echo "\$*" >> "${sbox}/systemctl.log"
 cmd="\${1:-}"
 count_file="${sbox}/restart_count"
 en_file="${sbox}/svc_enabled"
+perm_file="${sbox}/svc_en_perm"
+rt_file="${sbox}/svc_en_rt"
 act_file="${sbox}/svc_active"
-if [[ ! -f "\$en_file" ]]; then
-  echo "\${MOCK_INIT_ENABLED:-1}" > "\$en_file"
+
+sync_en_state() {
+  local p r
+  p="\$(cat "\$perm_file")"
+  r="\$(cat "\$rt_file")"
+  if [[ "\$p" == "1" ]]; then
+    echo "enabled" > "\$en_file"
+  elif [[ "\$r" == "1" ]]; then
+    echo "enabled-runtime" > "\$en_file"
+  else
+    echo "disabled" > "\$en_file"
+  fi
+}
+
+if [[ ! -f "\$perm_file" ]]; then
+  case "\${MOCK_INIT_ENABLED:-1}" in
+    1|enabled)
+      echo "1" > "\$perm_file"
+      echo "0" > "\$rt_file"
+      ;;
+    enabled-runtime)
+      echo "0" > "\$perm_file"
+      echo "1" > "\$rt_file"
+      ;;
+    *)
+      echo "0" > "\$perm_file"
+      echo "0" > "\$rt_file"
+      ;;
+  esac
+  sync_en_state
 fi
 if [[ ! -f "\$act_file" ]]; then
   echo "\${MOCK_INIT_ACTIVE:-1}" > "\$act_file"
@@ -316,7 +346,12 @@ case "\$cmd" in
       touch "${sbox}/failed_once"
       exit 1
     fi
-    echo "1" > "\$en_file"
+    if [[ "\$*" == *"--runtime"* ]]; then
+      echo "1" > "\$rt_file"
+    else
+      echo "1" > "\$perm_file"
+    fi
+    sync_en_state
     exit 0
     ;;
   disable)
@@ -324,15 +359,20 @@ case "\$cmd" in
       echo "mock systemctl disable called AFTER unit file was deleted!" >&2
       exit 1
     fi
-    echo "0" > "\$en_file"
+    if [[ "\$*" == *"--runtime"* ]]; then
+      echo "0" > "\$rt_file"
+    else
+      echo "0" > "\$perm_file"
+    fi
+    sync_en_state
     exit 0
     ;;
   is-enabled)
-    if [[ "\$(cat "\$en_file")" == "1" ]]; then
-      echo "enabled"
+    st="\$(cat "\$en_file")"
+    echo "\$st"
+    if [[ "\$st" == "enabled" || "\$st" == "enabled-runtime" ]]; then
       exit 0
     fi
-    echo "disabled"
     exit 1
     ;;
   show)
@@ -342,11 +382,38 @@ case "\$cmd" in
       cnt="\$(cat "\$count_file")"
     fi
     if [[ "\$*" == *"StatusText"* ]]; then
-      if [[ "\$mode" == "degraded" && "\$cnt" -eq 1 ]]; then
-        echo "degraded (1/2 nodes listening; retrying: node-2)"
-      else
-        echo "ready (2/2 nodes listening)"
+      if [[ "\$cnt" -eq 1 ]]; then
+        case "\$mode" in
+          degraded)
+            echo "degraded (1/2 nodes listening; retrying: node-2)"
+            exit 0
+            ;;
+          starting)
+            echo "starting (0/1 ready, 1 initializing, 0 failed)"
+            exit 0
+            ;;
+          ready_partial)
+            echo "ready (1/2 nodes listening)"
+            exit 0
+            ;;
+          status_empty)
+            echo ""
+            exit 0
+            ;;
+          status_unknown)
+            echo "unknown"
+            exit 0
+            ;;
+          status_read_error)
+            exit 1
+            ;;
+          status_wrong_count)
+            echo "ready (2/2 nodes listening)"
+            exit 0
+            ;;
+        esac
       fi
+      echo "ready (1/1 nodes listening)"
       exit 0
     fi
     if [[ "\$mode" == "stuck_activating" && "\$cnt" -eq 1 ]]; then
@@ -637,7 +704,7 @@ for fresh_mode in "fail_enable" "degraded_restart"; do
     "${S15}/etc/systemd/system/xiaov2b-node.service" "${S15}/etc/xiaov2b-node/config.yml"; do
     if [[ -e "$p" ]]; then fail "S15(${fresh_mode}) fresh-install rollback left file behind: $p"; fi
   done
-  assert_eq "$(cat "${S15}/svc_enabled")" "0" "S15(${fresh_mode}) disabled cleanly before unit removal"
+  assert_eq "$(cat "${S15}/svc_enabled")" "disabled" "S15(${fresh_mode}) disabled cleanly before unit removal"
   assert_eq "$(cat "${S15}/svc_active")" "0" "S15(${fresh_mode}) stopped cleanly before unit removal"
 done
 pass "Scenario 15: Failed fresh install (enable & degraded restart) stops/disables before removing unit and cleans all files"
@@ -698,29 +765,30 @@ MIXED_BEFORE="$(sha256sum "$MIXED_CONF" | awk '{print $1}')"
 assert_eq "$(sha256sum "$MIXED_CONF" | awk '{print $1}')" "$MIXED_BEFORE" "S16 mixed config unchanged on cancel"
 pass "Scenario 16: xnode add refuses corrupt YAML and defaults to non-destructive cancel on mixed placeholder"
 
-# --- Scenario 17 (v1.1.7 P1-1/P1-2): Upgrade rejects degraded StatusText & unit has TimeoutStartSec=180s ---
+# --- Scenario 17 (v1.1.8 P1-2): Upgrade strictly requires positive "ready (N/N nodes listening)" matching expected node count ---
 assert_file_contains "${S1}/etc/systemd/system/xiaov2b-node.service" "TimeoutStartSec=180s" "S17 TimeoutStartSec=180s"
-S17="$(setup_sandbox s17)"
-rc=0
-MOCK_SYSTEMCTL_MODE=degraded run_install "$S17" --version v1.1.7 --config "$NEW_VALID_CONF" || rc=$?
-assert_eq "$rc" "1" "S17 exit code on degraded upgrade"
-assert_eq "$(bin_tag "${S17}/usr/local/bin/xiaov2b-node")" "ORIG" "S17 bin rolled back"
-assert_eq "$(cli_tag "${S17}/usr/local/bin/xnode")" "ORIG" "S17 cli rolled back"
-assert_file_contains "${S17}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S17 unit rolled back"
-assert_file_contains "${S17}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S17 conf rolled back"
-assert_file_contains "${S17}/install.out" "升级验收未通过" "S17 reported degraded rejection"
-assert_file_contains "${S17}/install.out" "degraded (" "S17 printed degraded StatusText"
-pass "Scenario 17: Upgrade rejects degraded multi-node status with rollback and sets TimeoutStartSec=180s"
+for bad_st in "degraded" "starting" "ready_partial" "status_empty" "status_unknown" "status_read_error" "status_wrong_count"; do
+  S17="$(setup_sandbox "s17_${bad_st}")"
+  rc=0
+  MOCK_SYSTEMCTL_MODE="$bad_st" run_install "$S17" --version v1.1.8 --config "$NEW_VALID_CONF" || rc=$?
+  assert_eq "$rc" "1" "S17(${bad_st}) exit code on non-ready upgrade"
+  assert_eq "$(bin_tag "${S17}/usr/local/bin/xiaov2b-node")" "ORIG" "S17(${bad_st}) bin rolled back"
+  assert_eq "$(cli_tag "${S17}/usr/local/bin/xnode")" "ORIG" "S17(${bad_st}) cli rolled back"
+  assert_file_contains "${S17}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S17(${bad_st}) unit rolled back"
+  assert_file_contains "${S17}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S17(${bad_st}) conf rolled back"
+  assert_file_contains "${S17}/install.out" "升级验收未通过" "S17(${bad_st}) reported non-ready rejection"
+done
+pass "Scenario 17: Upgrade rejects degraded/empty/unknown/read-error/wrong-count StatusText with full rollback and TimeoutStartSec=180s"
 
-# --- Scenario 18 (v1.1.7 P2-2): Rollback preserves exact pre-upgrade (enabled x active) matrix under both fail_first & degraded ---
+# --- Scenario 18 (v1.1.8 P2-3): Rollback preserves exact pre-upgrade (disabled/enabled/enabled-runtime x active) matrix ---
 for rb_mode in "fail_first" "degraded"; do
-  for combo in "0:0" "1:0" "0:1" "1:1"; do
+  for combo in "disabled:0" "enabled:0" "enabled-runtime:0" "disabled:1" "enabled:1" "enabled-runtime:1"; do
     init_en="${combo%%:*}"
     init_act="${combo##*:}"
     S18="$(setup_sandbox "s18_${rb_mode}_${init_en}_${init_act}")"
     rc=0
     MOCK_INIT_ENABLED="$init_en" MOCK_INIT_ACTIVE="$init_act" MOCK_SYSTEMCTL_MODE="$rb_mode" \
-      run_install "$S18" --version v1.1.7 --config "$NEW_VALID_CONF" || rc=$?
+      run_install "$S18" --version v1.1.8 --config "$NEW_VALID_CONF" || rc=$?
     assert_eq "$rc" "1" "S18(${rb_mode}/${combo}) exit code"
     assert_eq "$(bin_tag "${S18}/usr/local/bin/xiaov2b-node")" "ORIG" "S18(${rb_mode}/${combo}) bin rolled back"
     assert_eq "$(cli_tag "${S18}/usr/local/bin/xnode")" "ORIG" "S18(${rb_mode}/${combo}) cli rolled back"
@@ -730,6 +798,6 @@ for rb_mode in "fail_first" "degraded"; do
     assert_eq "$(cat "${S18}/svc_active")" "$init_act" "S18(${rb_mode}/${combo}) active state preserved"
   done
 done
-pass "Scenario 18: Rollback faithfully restores all 4 (enabled x active) service states under both fail_first and degraded modes"
+pass "Scenario 18: Rollback faithfully restores all 6 (disabled/enabled/enabled-runtime x active) states under fail_first and degraded"
 
 echo "ALL 18 SCRIPT & ROLLBACK SCENARIOS PASSED!"

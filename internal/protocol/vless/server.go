@@ -50,7 +50,7 @@ type Server struct {
 	ln            net.Listener
 	listenIP      string
 	listenPort    int
-	tlsDomain     string // resolved TLS/ACME domain at Start() to detect restart-requiring changes
+	tlsDomains    []string // effective TLS/ACME domains resolved at Start()
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -66,8 +66,9 @@ func validateVLESSPanelConfig(nc config.NodeConfig, pc *panel.NodeConfigResp) (s
 	if netMode != "" && netMode != "tcp" && netMode != "raw" {
 		return "", fmt.Errorf("vless currently supports network=tcp/raw only (VLESS+Vision+REALITY/TLS), panel configured network=%q", pc.Network)
 	}
-	useReality := nc.CertMode == "reality" || nc.Reality != nil || int(pc.TLS) == 2
-	useTLS := !useReality && (nc.CertMode == "file" || nc.CertMode == "selfsigned" || nc.CertMode == "http" || nc.CertMode == "dns" || int(pc.TLS) == 1)
+	certMode := strings.ToLower(strings.TrimSpace(nc.CertMode))
+	useReality := certMode == "reality" || nc.Reality != nil || int(pc.TLS) == 2
+	useTLS := !useReality && (certMode == "file" || certMode == "selfsigned" || certMode == "http" || certMode == "dns" || int(pc.TLS) == 1)
 	if useReality {
 		return "reality", nil
 	}
@@ -328,7 +329,7 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
-func resolveVLESSTLSDomain(nc config.NodeConfig, pc *panel.NodeConfigResp) string {
+func resolveVLESSSNI(nc config.NodeConfig, pc *panel.NodeConfigResp) string {
 	sni := strings.TrimSpace(nc.SNI)
 	if sni == "" && pc != nil && pc.TLSSettings != nil {
 		sni = strings.TrimSpace(string(pc.TLSSettings.ServerName))
@@ -339,21 +340,18 @@ func resolveVLESSTLSDomain(nc config.NodeConfig, pc *panel.NodeConfigResp) strin
 	if sni == "" && pc != nil {
 		sni = strings.TrimSpace(pc.Host)
 	}
-	certDom := strings.TrimSpace(nc.CertDomain)
-	if certDom != "" {
-		return strings.ToLower(certDom)
-	}
-	return strings.ToLower(sni)
+	return sni
 }
 
-// UpdateConfig validates static listen address & transport compatibility and hot-reloads
-// REALITY short_id / server_name / dest / private_key without dropping connections (#2, v1.1.7 P1-3).
+// UpdateConfig validates static listen address, transport & TLS/ACME domain compatibility and
+// hot-reloads REALITY short_id / server_name / dest / private_key without dropping connections (#2, P1-1/P1-3).
 func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 	if nodeCfg == nil {
 		return nil
 	}
 	s.mu.RLock()
-	curIP, curPort, curTLSDom := s.listenIP, s.listenPort, s.tlsDomain
+	curIP, curPort := s.listenIP, s.listenPort
+	curDomains := append([]string(nil), s.tlsDomains...)
 	s.mu.RUnlock()
 	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
 		return err
@@ -363,14 +361,10 @@ func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
 		return err
 	}
 	if nextMode != s.mode {
-		return fmt.Errorf("vless security mode changed %q -> %q (requires restart)", s.mode, nextMode)
+		return fmt.Errorf("%w: vless security mode changed %q -> %q", protocol.ErrRestartRequired, s.mode, nextMode)
 	}
 	if s.mode == "tls" {
-		nextDom := resolveVLESSTLSDomain(s.deps.NodeConfig, nodeCfg)
-		if curTLSDom != "" && nextDom != "" && nextDom != curTLSDom {
-			return fmt.Errorf("vless tls domain changed %q -> %q (requires restart)", curTLSDom, nextDom)
-		}
-		return nil
+		return protocol.CheckStaticTLSUnchanged(s.deps.NodeConfig, curDomains, resolveVLESSSNI(s.deps.NodeConfig, nodeCfg))
 	}
 	if s.mode != "reality" {
 		return nil
@@ -401,16 +395,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 			reality.DetectPostHandshakeRecordsLens(rc)
 		}
 	} else if s.mode == "tls" {
-		sni := s.deps.NodeConfig.SNI
-		if sni == "" && s.deps.PanelConfig.TLSSettings != nil {
-			sni = string(s.deps.PanelConfig.TLSSettings.ServerName)
-		}
-		if sni == "" {
-			sni = s.deps.PanelConfig.ServerName
-		}
-		if sni == "" {
-			sni = s.deps.PanelConfig.Host
-		}
+		sni := resolveVLESSSNI(s.deps.NodeConfig, s.deps.PanelConfig)
 		tc, err := protocol.BuildTLSConfig(ctx, s.deps, sni, []string{"h2", "http/1.1"})
 		if err != nil {
 			cancel()
@@ -418,7 +403,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 		}
 		s.tlsCfg = tc
 		s.mu.Lock()
-		s.tlsDomain = resolveVLESSTLSDomain(s.deps.NodeConfig, s.deps.PanelConfig)
+		s.tlsDomains = protocol.EffectiveTLSDomains(s.deps.NodeConfig, sni)
 		s.mu.Unlock()
 	}
 

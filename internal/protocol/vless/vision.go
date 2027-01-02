@@ -888,9 +888,11 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 
 	var copyBuf []byte
 	for {
+		hasSpeedLimit := handle.HasSpeedLimit()
+		var rem time.Duration
 		if idleTimeout > 0 {
 			now := time.Now()
-			rem := idleTimeout
+			rem = idleTimeout
 			if lastActivity != nil {
 				rem = idleTimeout - now.Sub(time.Unix(0, lastActivity.Load()))
 				if rem < 50*time.Millisecond {
@@ -901,7 +903,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 				}
 			}
 			wait := rem
-			if !handle.HasSpeedLimit() && wait > readStep {
+			if !hasSpeedLimit && rem > 2*readStep && wait > readStep {
 				wait = readStep
 			}
 			_ = src.SetReadDeadline(now.Add(wait))
@@ -910,7 +912,12 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 			_ = src.SetReadDeadline(time.Time{})
 			_ = dst.SetWriteDeadline(time.Time{})
 		}
-		if !handle.HasSpeedLimit() {
+		// Active unlimited streams stay on 128 KiB io.CopyN (Linux splice(2) zero-copy).
+		// Only after idleTimeout - 2*readStep of silence (final idle window, rem <= 2*readStep)
+		// do we switch to per-read src.Read so any last-moment small packet immediately refreshes
+		// lastActivity BEFORE the quiet peer's idle deadline expires (v1.1.8 P2-1).
+		useDirectSplice := !hasSpeedLimit && (idleTimeout <= 0 || rem > 2*readStep)
+		if useDirectSplice {
 			n, err := io.CopyN(dst, src, visionSpliceChunk)
 			if n > 0 {
 				touch()
@@ -935,18 +942,26 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 		n, rErr := src.Read(copyBuf)
 		if n > 0 {
 			touch()
-			var limErr error
-			if isUpload {
-				limErr = handle.RecordUpload(ctx, n)
+			if handle.HasSpeedLimit() {
+				var limErr error
+				if isUpload {
+					limErr = handle.RecordUpload(ctx, n)
+				} else {
+					limErr = handle.RecordDownload(ctx, n)
+				}
+				if limErr != nil {
+					return limErr
+				}
+				// Refresh activity after rate-limiter pacing WaitN so heavily throttled transfers
+				// are never falsely killed by the quiet peer's idle check.
+				touch()
 			} else {
-				limErr = handle.RecordDownload(ctx, n)
+				if isUpload {
+					handle.AddUploadOnly(int64(n))
+				} else {
+					handle.AddDownloadOnly(int64(n))
+				}
 			}
-			if limErr != nil {
-				return limErr
-			}
-			// Refresh activity after rate-limiter pacing WaitN so heavily throttled transfers
-			// are never falsely killed by the quiet peer's idle check.
-			touch()
 			if idleTimeout > 0 {
 				_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
 			} else {
@@ -958,7 +973,7 @@ func directStreamHalf(ctx context.Context, dst, src net.Conn, handle *limiter.Us
 			touch()
 		}
 		if rErr != nil {
-			if isTimeoutErr(rErr) && peerActive() {
+			if isTimeoutErr(rErr) && (n > 0 || peerActive()) {
 				continue
 			}
 			return rErr

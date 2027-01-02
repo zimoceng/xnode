@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -299,6 +300,43 @@ func CheckStaticListenUnchanged(nc config.NodeConfig, curListenIP string, curPor
 	}
 	if curPort > 0 && (nextIP != curListenIP || nextPort != curPort) {
 		return fmt.Errorf("%w: listen %s:%d -> %s:%d", ErrRestartRequired, curListenIP, curPort, nextIP, nextPort)
+	}
+	return nil
+}
+
+// EffectiveTLSDomains resolves the normalized certificate domain list from local overrides
+// and the protocol-resolved SNI, matching tlsutil.BuildServerTLSConfig's exact priority.
+func EffectiveTLSDomains(nc config.NodeConfig, sni string) []string {
+	domains := tlsutil.ParseDomains(nc.CertDomain)
+	if len(domains) == 0 && strings.TrimSpace(sni) != "" {
+		domains = tlsutil.ParseDomains(sni)
+	}
+	return domains
+}
+
+// CheckStaticTLSUnchanged rejects candidate panel configs that drop, invalidate, or change
+// effective ACME certificate domains (cert_mode=http/dns), preventing hot-updates from
+// writing unbootable offline snapshots (v1.1.8 P1-1). Non-ACME modes (file / selfsigned / auto)
+// do not depend on panel-derived ACME domains and allow hot host updates cleanly.
+func CheckStaticTLSUnchanged(nc config.NodeConfig, curDomains []string, nextSNI string) error {
+	mode := strings.ToLower(strings.TrimSpace(nc.CertMode))
+	if mode != "http" && mode != "dns" {
+		return nil
+	}
+	nextDomains := EffectiveTLSDomains(nc, nextSNI)
+	if len(nextDomains) == 0 {
+		return fmt.Errorf("%w: ACME (%s) requires at least one domain (candidate config omitted domain)", ErrRestartRequired, mode)
+	}
+	for _, d := range nextDomains {
+		if !tlsutil.IsValidACMEDomain(d) {
+			return fmt.Errorf("%w: invalid ACME domain %q", ErrRestartRequired, d)
+		}
+		if mode == "http" && strings.HasPrefix(d, "*.") {
+			return fmt.Errorf("%w: wildcard domain %q requires cert_mode=dns", ErrRestartRequired, d)
+		}
+	}
+	if len(curDomains) > 0 && !slices.Equal(curDomains, nextDomains) {
+		return fmt.Errorf("%w: ACME certificate domains changed %v -> %v", ErrRestartRequired, curDomains, nextDomains)
 	}
 	return nil
 }

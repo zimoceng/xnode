@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"xiaov2b-node/internal/audit"
+	"xiaov2b-node/internal/config"
 	"xiaov2b-node/internal/limiter"
 	"xiaov2b-node/internal/panel"
 	"xiaov2b-node/internal/protocol"
@@ -47,6 +48,7 @@ type Server struct {
 	ln            net.Listener
 	listenIP      string
 	listenPort    int
+	tlsDomains    []string
 	listenSummary string
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -80,11 +82,29 @@ func (s *Server) UpdateUsers(users []panel.User) error {
 	return nil
 }
 
+func resolveTrojanSNI(nc config.NodeConfig, pc *panel.NodeConfigResp) string {
+	sni := strings.TrimSpace(nc.SNI)
+	if sni == "" && pc != nil {
+		sni = strings.TrimSpace(pc.Host)
+	}
+	if sni == "" && pc != nil {
+		sni = strings.TrimSpace(pc.ServerName)
+	}
+	return sni
+}
+
 func (s *Server) UpdateConfig(nodeCfg *panel.NodeConfigResp) error {
+	if nodeCfg == nil {
+		return nil
+	}
 	s.mu.RLock()
 	curIP, curPort := s.listenIP, s.listenPort
+	curDomains := append([]string(nil), s.tlsDomains...)
 	s.mu.RUnlock()
-	return protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg)
+	if err := protocol.CheckStaticListenUnchanged(s.deps.NodeConfig, curIP, curPort, nodeCfg); err != nil {
+		return err
+	}
+	return protocol.CheckStaticTLSUnchanged(s.deps.NodeConfig, curDomains, resolveTrojanSNI(s.deps.NodeConfig, nodeCfg))
 }
 
 func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
@@ -95,13 +115,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	if err != nil {
 		return err
 	}
-	sni := s.deps.NodeConfig.SNI
-	if sni == "" {
-		sni = s.deps.PanelConfig.Host
-	}
-	if sni == "" {
-		sni = s.deps.PanelConfig.ServerName
-	}
+	sni := resolveTrojanSNI(s.deps.NodeConfig, s.deps.PanelConfig)
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	tlsCfg, err := protocol.BuildTLSConfig(ctx, s.deps, sni, []string{"http/1.1"})
@@ -122,6 +136,7 @@ func (s *Server) Start(parentCtx context.Context, users []panel.User) error {
 	s.ln = rawLn
 	s.listenIP = listenIP
 	s.listenPort = port
+	s.tlsDomains = protocol.EffectiveTLSDomains(s.deps.NodeConfig, sni)
 	s.cancel = cancel
 	hostDisp := listenIP
 	if hostDisp == "" {
