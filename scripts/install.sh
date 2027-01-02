@@ -149,7 +149,7 @@ service_is_ready() {
 }
 
 # 升级验收要求严格读取 SubState=running 与明确全就绪 StatusText ("ready (N/N nodes listening)")，
-# 状态为空、读取命令失败、unknown、degraded 或节点数不符均视为未就绪并触发自动回滚（v1.1.8 P1-2）
+# 状态为空、读取命令失败、unknown、degraded、节点数不符或预期节点数未解析均视为未就绪并触发自动回滚（v1.1.8 P1-2 / v1.1.9）
 service_is_fully_ready() {
   LAST_READY_STATUS=""
   if ! systemctl is-active --quiet "$SERVICE_NAME"; then
@@ -175,12 +175,91 @@ service_is_fully_ready() {
     if [[ "$started_n" != "$total_n" ]]; then
       return 1
     fi
-    if [[ -n "${EXPECTED_NODE_COUNT:-}" && "${EXPECTED_NODE_COUNT}" =~ ^[1-9][0-9]*$ && "$total_n" != "${EXPECTED_NODE_COUNT}" ]]; then
-      return 1
+    if [[ -n "${EXPECTED_NODE_COUNT+x}" ]]; then
+      if [[ ! "${EXPECTED_NODE_COUNT}" =~ ^[1-9][0-9]*$ || "$total_n" != "${EXPECTED_NODE_COUNT}" ]]; then
+        return 1
+      fi
     fi
     return 0
   fi
   return 1
+}
+
+is_valid_unit_file_state() {
+  case "${1:-}" in
+    enabled|enabled-runtime|disabled|static|indirect|linked|linked-runtime|alias|masked|masked-runtime|generated|transient)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# 升级已有服务前严格采集 UnitFileState 与 ActiveState（有限重试，读错时在修改任何现网文件前安全中止，v1.1.9 P2）
+capture_pre_upgrade_service_state() {
+  PRE_ENABLE_STATE=""
+  WAS_ACTIVE_BEFORE="false"
+  if [[ ! -f "$UNIT_FILE" && ! -L "$UNIT_FILE" ]]; then
+    return 0
+  fi
+
+  local attempt en_state en_rc act_state act_rc
+  for attempt in 1 2 3; do
+    en_state=""
+    en_rc=0
+    en_state="$(systemctl show -p UnitFileState --value "$SERVICE_NAME" 2>/dev/null)" || en_rc=$?
+    if [[ "$en_rc" -eq 0 && -z "$en_state" ]]; then
+      # 兼容刚写入但尚未 daemon-reload 的本地 unit 文件：回退至 is-enabled 并仍执行白名单校验
+      en_state="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
+    fi
+    if [[ "$en_rc" -eq 0 ]] && is_valid_unit_file_state "$en_state"; then
+      PRE_ENABLE_STATE="$en_state"
+      break
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep "$READY_SLEEP"
+    fi
+  done
+
+  if ! is_valid_unit_file_state "$PRE_ENABLE_STATE"; then
+    echo "[ERROR] 升级前无法可靠读取已有服务 ${SERVICE_NAME} 的开机自启状态 (UnitFileState)，已中止升级，现网文件与服务未受任何影响！" >&2
+    return 1
+  fi
+  if [[ "$PRE_ENABLE_STATE" == "masked" || "$PRE_ENABLE_STATE" == "masked-runtime" ]]; then
+    echo "[ERROR] 检测到服务 ${SERVICE_NAME} 当前处于 ${PRE_ENABLE_STATE} 状态，请先人工确认并 unmask 后再执行升级！" >&2
+    return 1
+  fi
+
+  local active_ok="false"
+  for attempt in 1 2 3; do
+    act_state=""
+    act_rc=0
+    act_state="$(systemctl show -p ActiveState --value "$SERVICE_NAME" 2>/dev/null)" || act_rc=$?
+    if [[ "$act_rc" -eq 0 ]]; then
+      case "$act_state" in
+        active|reloading|activating)
+          WAS_ACTIVE_BEFORE="true"
+          active_ok="true"
+          break
+          ;;
+        inactive|failed|deactivating|maintenance)
+          WAS_ACTIVE_BEFORE="false"
+          active_ok="true"
+          break
+          ;;
+      esac
+    fi
+    if [[ "$attempt" -lt 3 ]]; then
+      sleep "$READY_SLEEP"
+    fi
+  done
+
+  if [[ "$active_ok" != "true" ]]; then
+    echo "[ERROR] 升级前无法可靠读取已有服务 ${SERVICE_NAME} 的运行状态 (ActiveState)，已中止升级，现网文件与服务未受任何影响！" >&2
+    return 1
+  fi
+  return 0
 }
 
 rollback_all_files_and_service() {
@@ -202,10 +281,13 @@ rollback_all_files_and_service() {
     rm -f "$CLI_PATH"
   fi
   if [[ "$HAS_PREV_UNIT" == "true" && -f "${UNIT_FILE}.prev" ]]; then
-    # 若原 unit 为 static（无 [Install] 段），先在覆盖新版 unit 前撤销本次新增的持久 .wants 软链
-    if [[ "$PRE_ENABLE_STATE" == "static" ]]; then
-      systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
-    fi
+    # 若原 unit 无独立持久 [Install] 段（static/indirect/alias/generated/transient），
+    # 先在覆盖新版 unit 前撤销本次新增的持久 .wants 软链
+    case "$PRE_ENABLE_STATE" in
+      static|indirect|alias|generated|transient)
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        ;;
+    esac
     mv -f "${UNIT_FILE}.prev" "$UNIT_FILE"
     systemctl daemon-reload || true
   elif [[ "$UNIT_CREATED_NEW" == "true" ]]; then
@@ -236,12 +318,18 @@ rollback_all_files_and_service() {
           echo "[ERROR] 回滚警告：恢复临时启用 (systemctl enable --runtime ${SERVICE_NAME}) 失败，请人工检查！" >&2
         fi
         ;;
-      static)
-        ;;
-      *)
+      disabled)
         if ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
           echo "[ERROR] 回滚警告：恢复禁用开机自启 (systemctl disable ${SERVICE_NAME}) 失败，请人工检查！" >&2
         fi
+        ;;
+      static|indirect|alias|generated|transient)
+        ;;
+      linked|linked-runtime)
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        ;;
+      *)
+        echo "[ERROR] 回滚警告：升级前启用状态未知 (${PRE_ENABLE_STATE:-<empty>})，已跳过修改开机自启状态，请人工检查！" >&2
         ;;
     esac
   fi
@@ -574,6 +662,10 @@ if [[ -n "$EFFECTIVE_PREFLIGHT_CONF" ]]; then
 fi
 
 echo "=== 2. 备份现网文件、准备目录并原子切换 ==="
+# 在触碰任何目录、权限或现网文件前，先严格采集已有服务的启用方式与运行状态（v1.1.9 P2）
+if ! capture_pre_upgrade_service_state; then
+  exit 1
+fi
 if [[ "$TEST_SANDBOX" != "true" ]]; then
   if ! id -u "$SERVICE_NAME" >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_NAME"
@@ -588,11 +680,7 @@ if [[ "$TEST_SANDBOX" != "true" ]]; then
   chmod 0750 "/var/lib/xiaov2b-node" "${CACHE_DIR}" "${CERT_DIR}"
 fi
 
-# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元）并分别记录 enabled / enabled-runtime / active 状态
-PRE_ENABLE_STATE="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
-if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-  WAS_ACTIVE_BEFORE="true"
-fi
+# 统一备份全部四类现网文件（二进制 / CLI / 配置文件 / Systemd 单元）
 if [[ -f "$BIN_PATH" ]]; then
   safe_install 0755 root root "$BIN_PATH" "${BIN_PATH}.prev"
   HAS_PREV_BIN="true"
@@ -802,6 +890,9 @@ else
   EXPECTED_NODE_COUNT=""
   if [[ "$check_out" =~ config\ OK\ \(([1-9][0-9]*)\ node\(s\)\ configured: ]]; then
     EXPECTED_NODE_COUNT="${BASH_REMATCH[1]}"
+  else
+    echo "[ERROR] 升级验收前置失败：无法从 -check 输出解析预期节点数，拒绝继续启动并触发自动回滚！" >&2
+    exit 1
   fi
   restart_ok="false"
   if systemctl restart "$SERVICE_NAME"; then

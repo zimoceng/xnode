@@ -45,7 +45,7 @@ jobs:
           shellcheck -S warning scripts/install.sh scripts/xnode.sh scripts/test_scripts.sh
           ! grep -rn $'\r' scripts/ configs/
 
-      - name: Run install/rollback 18-scenario and xnode CLI test suite
+      - name: Run install/rollback 19-scenario and xnode CLI test suite
         run: |
           go build -trimpath -ldflags "-X main.gitCommit=${GITHUB_SHA::7}" -o /tmp/xnode-test-bin ./cmd/xiaov2b-node
           bash scripts/test_scripts.sh /tmp/xnode-test-bin

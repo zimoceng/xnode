@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Automated verification harness for scripts/install.sh and scripts/xnode.sh.
-# Exercises ALL 18 install/rollback/CLI scenarios, plus token env precedence,
+# Exercises ALL 19 install/rollback/CLI scenarios, plus token env precedence,
 # flock concurrency lock, 0/2/4-space YAML appending, comment-placeholder handling, and JSON logs.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -261,19 +261,23 @@ rt_file="${sbox}/svc_en_rt"
 act_file="${sbox}/svc_active"
 
 sync_en_state() {
-  local p r
+  local p r base
   p="\$(cat "\$perm_file")"
   r="\$(cat "\$rt_file")"
-  if [[ "\$p" == "1" ]]; then
+  base="\$(cat "${sbox}/svc_en_base")"
+  if [[ "\$base" == "masked" || "\$base" == "masked-runtime" ]]; then
+    echo "\$base" > "\$en_file"
+  elif [[ "\$p" == "1" ]]; then
     echo "enabled" > "\$en_file"
   elif [[ "\$r" == "1" ]]; then
     echo "enabled-runtime" > "\$en_file"
   else
-    echo "disabled" > "\$en_file"
+    echo "\$base" > "\$en_file"
   fi
 }
 
 if [[ ! -f "\$perm_file" ]]; then
+  echo "disabled" > "${sbox}/svc_en_base"
   case "\${MOCK_INIT_ENABLED:-1}" in
     1|enabled)
       echo "1" > "\$perm_file"
@@ -282,6 +286,11 @@ if [[ ! -f "\$perm_file" ]]; then
     enabled-runtime)
       echo "0" > "\$perm_file"
       echo "1" > "\$rt_file"
+      ;;
+    static|masked|masked-runtime)
+      echo "\${MOCK_INIT_ENABLED}" > "${sbox}/svc_en_base"
+      echo "0" > "\$perm_file"
+      echo "0" > "\$rt_file"
       ;;
     *)
       echo "0" > "\$perm_file"
@@ -377,9 +386,36 @@ case "\$cmd" in
     ;;
   show)
     mode="\${MOCK_SYSTEMCTL_MODE:-ok}"
+    pre_fault="\${MOCK_PRE_STATE_FAULT:-none}"
     cnt=0
     if [[ -f "\$count_file" ]]; then
       cnt="\$(cat "\$count_file")"
+    fi
+    if [[ "\$*" == *"UnitFileState"* ]]; then
+      if [[ "\$pre_fault" == "enable_always" ]]; then
+        exit 1
+      fi
+      if [[ "\$pre_fault" == "enable_once" && ! -f "${sbox}/pre_en_faulted" ]]; then
+        touch "${sbox}/pre_en_faulted"
+        exit 1
+      fi
+      cat "\$en_file"
+      exit 0
+    fi
+    if [[ "\$*" == *"ActiveState"* ]]; then
+      if [[ "\$pre_fault" == "active_always" ]]; then
+        exit 1
+      fi
+      if [[ "\$pre_fault" == "active_once" && ! -f "${sbox}/pre_act_faulted" ]]; then
+        touch "${sbox}/pre_act_faulted"
+        exit 1
+      fi
+      if [[ "\$(cat "\$act_file")" == "1" ]]; then
+        echo "active"
+      else
+        echo "inactive"
+      fi
+      exit 0
     fi
     if [[ "\$*" == *"StatusText"* ]]; then
       if [[ "\$cnt" -eq 1 ]]; then
@@ -800,4 +836,70 @@ for rb_mode in "fail_first" "degraded"; do
 done
 pass "Scenario 18: Rollback faithfully restores all 6 (disabled/enabled/enabled-runtime x active) states under fail_first and degraded"
 
-echo "ALL 18 SCRIPT & ROLLBACK SCENARIOS PASSED!"
+# --- Scenario 19 (v1.1.9 P2 & Low): Pre-upgrade state read faults (transient retry vs persistent abort), masked guard & fail-closed -check node count ---
+# 19a: Transient single read fault on UnitFileState / ActiveState retries and preserves original enabled+active across rollback
+for t_fault in "enable_once" "active_once"; do
+  S19T="$(setup_sandbox "s19_${t_fault}")"
+  rc=0
+  MOCK_INIT_ENABLED=enabled MOCK_INIT_ACTIVE=1 MOCK_PRE_STATE_FAULT="$t_fault" MOCK_SYSTEMCTL_MODE=fail_first \
+    run_install "$S19T" --version v1.1.9 --config "$NEW_VALID_CONF" || rc=$?
+  assert_eq "$rc" "1" "S19(${t_fault}) exit code"
+  assert_eq "$(bin_tag "${S19T}/usr/local/bin/xiaov2b-node")" "ORIG" "S19(${t_fault}) bin rolled back"
+  assert_eq "$(cat "${S19T}/svc_enabled")" "enabled" "S19(${t_fault}) enabled preserved after retry"
+  assert_eq "$(cat "${S19T}/svc_active")" "1" "S19(${t_fault}) active preserved after retry"
+done
+
+# 19b: Persistent UnitFileState / ActiveState read failure aborts BEFORE mutating any live file or calling enable/restart
+for p_fault in "enable_always" "active_always"; do
+  S19P="$(setup_sandbox "s19_${p_fault}")"
+  rc=0
+  MOCK_INIT_ENABLED=enabled MOCK_INIT_ACTIVE=1 MOCK_PRE_STATE_FAULT="$p_fault" \
+    run_install "$S19P" --version v1.1.9 --config "$NEW_VALID_CONF" || rc=$?
+  assert_eq "$rc" "1" "S19(${p_fault}) exit code"
+  assert_eq "$(bin_tag "${S19P}/usr/local/bin/xiaov2b-node")" "ORIG" "S19(${p_fault}) live bin untouched"
+  assert_eq "$(cli_tag "${S19P}/usr/local/bin/xnode")" "ORIG" "S19(${p_fault}) live cli untouched"
+  assert_file_contains "${S19P}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S19(${p_fault}) live unit untouched"
+  assert_file_contains "${S19P}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S19(${p_fault}) live conf untouched"
+  assert_eq "$(cat "${S19P}/svc_enabled")" "enabled" "S19(${p_fault}) enabled untouched"
+  assert_eq "$(cat "${S19P}/svc_active")" "1" "S19(${p_fault}) active untouched"
+  assert_file_not_contains "${S19P}/systemctl.log" "restart xiaov2b-node" "S19(${p_fault}) did not restart"
+  assert_file_not_contains "${S19P}/systemctl.log" "enable xiaov2b-node" "S19(${p_fault}) did not enable"
+done
+
+# 19c: Masked service aborts cleanly before modifying live files
+S19M="$(setup_sandbox s19_masked)"
+rc=0
+MOCK_INIT_ENABLED=masked MOCK_INIT_ACTIVE=0 \
+  run_install "$S19M" --version v1.1.9 --config "$NEW_VALID_CONF" || rc=$?
+assert_eq "$rc" "1" "S19(masked) exit code"
+assert_eq "$(bin_tag "${S19M}/usr/local/bin/xiaov2b-node")" "ORIG" "S19(masked) live bin untouched"
+assert_eq "$(cli_tag "${S19M}/usr/local/bin/xnode")" "ORIG" "S19(masked) live cli untouched"
+assert_file_contains "${S19M}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S19(masked) live unit untouched"
+assert_file_contains "${S19M}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S19(masked) live conf untouched"
+assert_file_not_contains "${S19M}/systemctl.log" "restart xiaov2b-node" "S19(masked) did not restart"
+assert_file_not_contains "${S19M}/systemctl.log" "enable xiaov2b-node" "S19(masked) did not enable"
+assert_file_contains "${S19M}/install.out" "masked" "S19(masked) reported masked state"
+
+# 19d: -check succeeds with unexpected format missing node count -> fail-closed rollback
+BAD_CHECK_BIN="${WORK}/bad_check_bin"
+cat > "$BAD_CHECK_BIN" <<EOF
+#!/usr/bin/env bash
+# XNODE_BIN_TAG=BADCHK
+if [[ "\${1:-}" == "-check" ]]; then
+  echo "config OK"
+  exit 0
+fi
+exec "${REAL_BIN}" "\$@"
+EOF
+chmod 0755 "$BAD_CHECK_BIN"
+S19C="$(setup_sandbox s19_badcheck)"
+rc=0
+run_install "$S19C" --binary "$BAD_CHECK_BIN" --config "$NEW_VALID_CONF" || rc=$?
+assert_eq "$rc" "1" "S19(badcheck) exit code"
+assert_eq "$(bin_tag "${S19C}/usr/local/bin/xiaov2b-node")" "ORIG" "S19(badcheck) bin rolled back"
+assert_file_contains "${S19C}/etc/systemd/system/xiaov2b-node.service" "UNIT_TAG=ORIG" "S19(badcheck) unit rolled back"
+assert_file_contains "${S19C}/etc/xiaov2b-node/config.yml" "CONF_TAG=ORIG" "S19(badcheck) conf rolled back"
+assert_file_contains "${S19C}/install.out" "无法从 -check 输出解析预期节点数" "S19(badcheck) reported parse failure"
+pass "Scenario 19: Pre-upgrade state retry/abort, masked unit protection, and fail-closed -check node-count parsing"
+
+echo "ALL 19 SCRIPT & ROLLBACK SCENARIOS PASSED!"
